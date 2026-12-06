@@ -9,7 +9,7 @@ use shellumi_server_domain::{DomainError, Vault, VaultMember, VaultRole, VaultTy
 use shellumi_server_protocol::{
     ChangeFeedResponse, CommitBatchRequest, CommitBatchResponse, CreateVaultRequest,
     EncryptedEnvelope, SnapshotResponse, SyncChangeItem, UpdateVaultRequest, VaultListResponse,
-    VaultResponse, CURRENT_PROTOCOL_VERSION,
+    VaultRecordFormat, VaultResponse, CURRENT_PROTOCOL_VERSION, GROUP_GRAPH_ENTITY_V1,
 };
 use shellumi_server_store::Store;
 use std::sync::Arc;
@@ -20,6 +20,20 @@ mod collab;
 pub struct SyncEngine<S: Store> {
     pub(crate) store: Arc<S>,
     pub(crate) max_record_bytes: usize,
+}
+
+/// An explicit acknowledgment of a vault's immutable record format on a data request.
+#[derive(Clone, Copy, Default)]
+pub struct RecordAccess<'a> {
+    pub format: Option<&'a str>,
+    pub device: Option<Uuid>,
+}
+
+fn enforce_record_format(vault: &Vault, requested: Option<&str>) -> Result<(), DomainError> {
+    if vault.record_format.map(VaultRecordFormat::as_str) != requested {
+        return Err(DomainError::VaultRecordFormatMismatch);
+    }
+    Ok(())
 }
 
 impl<S: Store> SyncEngine<S> {
@@ -50,6 +64,7 @@ impl<S: Store> SyncEngine<S> {
             tenant_id,
             owner_id: user_id,
             vault_type: vtype,
+            record_format: req.record_format,
             encrypted_name: req.encrypted_name.or(req.name),
             active_key_epoch: 1,
             server_sequence: 0,
@@ -72,6 +87,7 @@ impl<S: Store> SyncEngine<S> {
             tenant_id: vault.tenant_id,
             owner_id: vault.owner_id,
             vault_type: vault.vault_type.as_str().to_string(),
+            record_format: vault.record_format,
             encrypted_name: vault.encrypted_name,
             active_key_epoch: vault.active_key_epoch,
             server_sequence: vault.server_sequence,
@@ -91,6 +107,7 @@ impl<S: Store> SyncEngine<S> {
                 tenant_id: v.tenant_id,
                 owner_id: v.owner_id,
                 vault_type: v.vault_type.as_str().to_string(),
+                record_format: v.record_format,
                 encrypted_name: v.encrypted_name,
                 active_key_epoch: v.active_key_epoch,
                 server_sequence: v.server_sequence,
@@ -130,6 +147,7 @@ impl<S: Store> SyncEngine<S> {
             tenant_id: vault.tenant_id,
             owner_id: vault.owner_id,
             vault_type: vault.vault_type.as_str().to_string(),
+            record_format: vault.record_format,
             encrypted_name: vault.encrypted_name,
             active_key_epoch: vault.active_key_epoch,
             server_sequence: vault.server_sequence,
@@ -189,6 +207,17 @@ impl<S: Store> SyncEngine<S> {
         device_id: Uuid,
         req: CommitBatchRequest,
     ) -> Result<CommitBatchResponse, DomainError> {
+        self.commit_batch_with_record_format(user_id, device_id, req, None)
+            .await
+    }
+
+    pub async fn commit_batch_with_record_format(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        req: CommitBatchRequest,
+        format: Option<&str>,
+    ) -> Result<CommitBatchResponse, DomainError> {
         if req.protocol_version != CURRENT_PROTOCOL_VERSION {
             return Err(DomainError::InvalidInput(format!(
                 "Unsupported protocol version {}: current is {}",
@@ -240,6 +269,9 @@ impl<S: Store> SyncEngine<S> {
             return Err(DomainError::DeviceRevoked);
         }
 
+        enforce_record_format(&vault, format)?;
+        let stable_groups = vault.record_format == Some(VaultRecordFormat::StableGroupGraphV1);
+
         // Idempotency check: compute SHA-256 digest of request mutation payload
         let mutations_bytes =
             serde_json::to_vec(&req.mutations).map_err(|e| DomainError::Internal(e.to_string()))?;
@@ -264,6 +296,25 @@ impl<S: Store> SyncEngine<S> {
 
         // Validate cryptographic signatures and envelopes for each mutation
         for mutation in &req.mutations {
+            match (stable_groups, mutation.entity_type.as_str()) {
+                (false, GROUP_GRAPH_ENTITY_V1) | (true, "group") => {
+                    return Err(DomainError::VaultRecordFormatMismatch);
+                }
+                (true, GROUP_GRAPH_ENTITY_V1) => {
+                    let id = Uuid::parse_str(&mutation.object_id).map_err(|_| {
+                        DomainError::InvalidInput(
+                            "Stable group record requires a canonical UUID".into(),
+                        )
+                    })?;
+                    if id.is_nil() || id.to_string() != mutation.object_id {
+                        return Err(DomainError::InvalidInput(
+                            "Stable group record requires a canonical UUID".into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
             if mutation.key_epoch < vault.active_key_epoch {
                 return Err(DomainError::StaleKeyEpoch {
                     current: vault.active_key_epoch,
@@ -309,6 +360,17 @@ impl<S: Store> SyncEngine<S> {
                         "Active mutations must include an encrypted envelope".to_string(),
                     )
                 })?;
+                if stable_groups
+                    && (env.format_version != 1
+                        || env.suite != "aes256gcm_dek_v1"
+                        || env.key_epoch != mutation.key_epoch
+                        || !env.salt.is_empty()
+                        || env.kdf_iterations != 0)
+                {
+                    return Err(DomainError::InvalidEnvelope(
+                        "This vault requires an epoch-bound direct-DEK record envelope".into(),
+                    ));
+                }
                 validate_envelope(env, self.max_record_bytes)
                     .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             }
@@ -331,6 +393,24 @@ impl<S: Store> SyncEngine<S> {
         since_sequence: u64,
         limit: usize,
     ) -> Result<ChangeFeedResponse, DomainError> {
+        self.get_changes_with_record_access(
+            user_id,
+            vault_id,
+            since_sequence,
+            limit,
+            RecordAccess::default(),
+        )
+        .await
+    }
+
+    pub async fn get_changes_with_record_access(
+        &self,
+        user_id: Uuid,
+        vault_id: Uuid,
+        since_sequence: u64,
+        limit: usize,
+        access: RecordAccess<'_>,
+    ) -> Result<ChangeFeedResponse, DomainError> {
         let vault = self
             .store
             .find_vault_by_id(vault_id)
@@ -346,6 +426,8 @@ impl<S: Store> SyncEngine<S> {
             .get_vault_member_role(vault_id, user_id)
             .await?
             .ok_or(DomainError::NotFound)?;
+
+        self.authorize_record_read(&vault, user_id, access).await?;
 
         if since_sequence > vault.server_sequence {
             return Err(DomainError::CursorExpired);
@@ -416,6 +498,22 @@ impl<S: Store> SyncEngine<S> {
         vault_id: Uuid,
         requested_revision: Option<u64>,
     ) -> Result<SnapshotResponse, DomainError> {
+        self.get_snapshot_with_record_access(
+            user_id,
+            vault_id,
+            requested_revision,
+            RecordAccess::default(),
+        )
+        .await
+    }
+
+    pub async fn get_snapshot_with_record_access(
+        &self,
+        user_id: Uuid,
+        vault_id: Uuid,
+        requested_revision: Option<u64>,
+        access: RecordAccess<'_>,
+    ) -> Result<SnapshotResponse, DomainError> {
         let vault = self
             .store
             .find_vault_by_id(vault_id)
@@ -431,6 +529,8 @@ impl<S: Store> SyncEngine<S> {
             .get_vault_member_role(vault_id, user_id)
             .await?
             .ok_or(DomainError::NotFound)?;
+
+        self.authorize_record_read(&vault, user_id, access).await?;
 
         let (watermark, records_raw) = self
             .store
@@ -462,6 +562,31 @@ impl<S: Store> SyncEngine<S> {
             server_sequence: watermark,
             records,
         })
+    }
+    async fn authorize_record_read(
+        &self,
+        vault: &Vault,
+        user_id: Uuid,
+        access: RecordAccess<'_>,
+    ) -> Result<(), DomainError> {
+        enforce_record_format(vault, access.format)?;
+        if vault.record_format.is_some() {
+            let id = access.device.ok_or(DomainError::Unauthenticated)?;
+            let device = self
+                .store
+                .find_device_by_id(id)
+                .await?
+                .ok_or(DomainError::DeviceNotFound)?;
+            if device.user_id != user_id {
+                return Err(DomainError::PermissionDenied(
+                    "Device does not belong to the authenticated user".into(),
+                ));
+            }
+            if device.revoked_at.is_some() {
+                return Err(DomainError::DeviceRevoked);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -583,6 +708,7 @@ mod tests {
             name: Some("Personal Vault".to_string()),
             encrypted_name: None,
             vault_type: "personal".to_string(),
+            record_format: None,
         };
 
         let vault = engine.create_vault(user_id, org_id, req).await.unwrap();
@@ -622,6 +748,7 @@ mod tests {
                     name: Some("Sync Vault".to_string()),
                     encrypted_name: None,
                     vault_type: "personal".to_string(),
+                    record_format: None,
                 },
             )
             .await
@@ -746,6 +873,7 @@ mod tests {
                     name: Some("CAS Vault".to_string()),
                     encrypted_name: None,
                     vault_type: "personal".to_string(),
+                    record_format: None,
                 },
             )
             .await
@@ -880,6 +1008,7 @@ mod tests {
                     name: Some("Idem Vault".to_string()),
                     encrypted_name: None,
                     vault_type: "personal".to_string(),
+                    record_format: None,
                 },
             )
             .await
@@ -956,6 +1085,7 @@ mod tests {
                     name: Some("Tombstone Vault".to_string()),
                     encrypted_name: None,
                     vault_type: "personal".to_string(),
+                    record_format: None,
                 },
             )
             .await

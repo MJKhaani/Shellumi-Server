@@ -1639,3 +1639,29 @@ This journal records every increment, decision, test execution, and verification
 - Known limitations / failed attempts: Initial tag was deleted locally and remotely to ensure release workflow incorporates multi-platform matrix before publishing.
 - Next precise step: Commit changes, push main, recreate tag v0.1.0-alpha and push tag to origin.
 - Issue / PR / CI evidence: User requested multi-platform support, local/remote tag deletion, and re-push.
+
+## 2026-12-06T07:59:00Z — TASK-EXTENDED-GROUPS-FENCE — Fence stable group graph records
+- Status: planned
+- Baseline / commit: 600cb93.
+- Objective and acceptance criteria: New opt-in vaults persist an immutable stable-group record format. Old readers/writers cannot receive or edit their records; existing vaults remain legacy by default.
+- Implementation / files changed: v1 protocol DTO, migration, API/store/sync authorization, OpenAPI, contract and integration tests.
+- Data migration or API compatibility: Existing rows default to legacy; no in-place conversion or automatic migration to the new format.
+- Security / privacy review: Preserve role, device, signature, epoch and CAS validation; never decrypt records. New record storage is not proof of Desktop graph support.
+- Tests added (file + test names): Planned downgrade, wrong-device, revocation, stable UUID, group tombstone and opaque snapshot/delta tests.
+- Verification executed (exact commands, OS, counts, pass/fail/skip): None yet.
+- Known limitations / failed attempts: Client adoption, graph processing, credential transport and existing-vault migration tracked separately.
+- Next precise step: Implement immutable format fence in API and service.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T08:02:58Z — TASK-EXTENDED-GROUPS-FENCE — Verify the v1 compatibility barrier
+- Status: partial
+- Baseline / commit: 600cb93; changes in isolated worktree, PR CI pending.
+- Objective and acceptance criteria: Persist a new vault's explicit format; preserve legacy defaults, role and device checks; reject unenrolled/mismatched clients before applying or showing opaque records.
+- Implementation / files changed: Protocol/domain DTO; sync commit and read gates, HTTP negotiation and errors; PostgreSQL persistence and forward migration; REST and store tests; API/OpenAPI, compatibility, architecture, roadmap, restore and changelog; ADR 0008.
+- Data migration or API compatibility: Existing vaults default to legacy. New format is immutable, opt-in only and reuses v1 HTTP. Both snapshot aliases and the delta/commit routes share the compatibility requirement. Do not downgrade a server backing opted-in vaults.
+- Security / privacy review: No plaintext processing. Existing signature, role, epochs, CAS, membership and key wrapping remain; fenced reads require an active owned device. Capability acknowledgment is not authorization.
+- Tests added (file + test names): sync_and_vaults.rs stable_group_records_require_explicit_format_on_every_data_route; postgres_acceptance.rs record_format_migration_preserves_existing_legacy_vaults and persistence assertions in fresh_database_bootstrap_is_atomic_and_single_use.
+- Verification executed (exact commands, OS, counts, pass/fail/skip): Linux Rust 1.100.1: cargo +1.100.1 test --locked -p shellumi-server --test sync_and_vaults --test contract_fixtures, 17 passed; cargo +1.100.1 test --locked -p shellumi-server-store --test postgres_acceptance --no-run, compiled; cargo +1.100.1 fmt --all -- --check and git diff --check passed. PyYAML parsed the OpenAPI file and confirmed the four data routes use the shared header. No live PostgreSQL run here because no test DB is available; full workspace/audit/build and PostgreSQL execution await CI.
+- Known limitations / failed attempts: No in-place vault conversion, no Desktop interoperability claim, no client graph decode or credential transport added by the server fence.
+- Next precise step: Run exact-head PR and PostgreSQL acceptance CI, then integrate client graph/epoch path and validate synchronized parent/Windows identity links across devices.
+- Issue / PR / CI evidence: Pending.

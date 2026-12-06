@@ -605,6 +605,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
         "delta_sync_v1".to_string(),
         "websocket_notifications_v1".to_string(),
         "team_sharing_v1".to_string(),
+        shellumi_server_protocol::VAULT_RECORD_FORMAT_FENCE_V1.to_string(),
     ];
     if state.config.collab_enabled {
         supported_features.push("terminal_collab_v1".to_string());
@@ -1418,7 +1419,16 @@ async fn commit_batch_handler(
         }
     };
 
-    match state.sync.commit_batch(claims.sub, device_id, req).await {
+    match state
+        .sync
+        .commit_batch_with_record_format(
+            claims.sub,
+            device_id,
+            req,
+            requested_record_format(&headers),
+        )
+        .await
+    {
         Ok(resp) => {
             let notif_id = Uuid::new_v4();
             state
@@ -1484,7 +1494,13 @@ async fn get_changes_handler(
 
     match state
         .sync
-        .get_changes(claims.sub, vault_id, since_seq, limit)
+        .get_changes_with_record_access(
+            claims.sub,
+            vault_id,
+            since_seq,
+            limit,
+            record_access(&headers),
+        )
         .await
     {
         Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())),
@@ -1508,7 +1524,11 @@ async fn get_snapshot_handler(
         }
     };
 
-    match state.sync.get_snapshot(claims.sub, vault_id, None).await {
+    match state
+        .sync
+        .get_snapshot_with_record_access(claims.sub, vault_id, None, record_access(&headers))
+        .await
+    {
         Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())),
         Err(err) => {
             let (status, err_resp) = map_domain_error(err);
@@ -1545,7 +1565,11 @@ async fn get_snapshot_with_revision_handler(
         }
     };
 
-    match state.sync.get_snapshot(claims.sub, vault_id, req_rev).await {
+    match state
+        .sync
+        .get_snapshot_with_record_access(claims.sub, vault_id, req_rev, record_access(&headers))
+        .await
+    {
         Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())),
         Err(err) => {
             let (status, err_resp) = map_domain_error(err);
@@ -2363,6 +2387,24 @@ async fn collab_events_sse_handler(
         .into_response()
 }
 
+fn requested_record_format(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers
+        .get_all(shellumi_server_protocol::RECORD_FORMAT_HEADER)
+        .iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some("");
+    }
+    Some(first.to_str().unwrap_or_default())
+}
+
+fn record_access(headers: &HeaderMap) -> shellumi_server_sync::RecordAccess<'_> {
+    shellumi_server_sync::RecordAccess {
+        format: requested_record_format(headers),
+        device: extract_device_id(headers).ok(),
+    }
+}
+
 fn extract_device_id(headers: &HeaderMap) -> Result<Uuid, DomainError> {
     let header_val = headers
         .get("x-device-id")
@@ -2435,6 +2477,9 @@ fn map_domain_error(err: DomainError) -> (StatusCode, Json<ErrorResponse>) {
         DomainError::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
         DomainError::PermissionDenied(_) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
         DomainError::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+        DomainError::VaultRecordFormatMismatch => {
+            (StatusCode::CONFLICT, "VAULT_RECORD_FORMAT_MISMATCH")
+        }
         DomainError::RevisionConflict { .. } => (StatusCode::CONFLICT, "REVISION_CONFLICT"),
         DomainError::IdempotencyConflict { .. } => (StatusCode::CONFLICT, "IDEMPOTENCY_CONFLICT"),
         DomainError::InvalidSignature(_) => (StatusCode::FORBIDDEN, "INVALID_SIGNATURE"),

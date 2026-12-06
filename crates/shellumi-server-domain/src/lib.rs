@@ -46,6 +46,9 @@ pub enum DomainError {
     #[error("Resource not found")]
     NotFound,
 
+    #[error("Client record format does not match this vault")]
+    VaultRecordFormatMismatch,
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -292,6 +295,8 @@ pub struct Vault {
     pub tenant_id: Uuid,
     pub owner_id: Uuid,
     pub vault_type: VaultType,
+    #[serde(default)]
+    pub record_format: Option<shellumi_server_protocol::VaultRecordFormat>,
     pub encrypted_name: Option<String>,
     pub active_key_epoch: u32,
     pub server_sequence: u64,

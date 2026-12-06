@@ -1,5 +1,8 @@
-use shellumi_server_domain::{Organization, Session, User};
-use shellumi_server_store::{PgStore, SettingsRepository, UserRepository};
+use shellumi_server_domain::{
+    Organization, Session, User, Vault, VaultMember, VaultRole, VaultType,
+};
+use shellumi_server_protocol::VaultRecordFormat;
+use shellumi_server_store::{PgStore, SettingsRepository, UserRepository, VaultRepository};
 use uuid::Uuid;
 
 fn bootstrap_data(name: &str) -> (User, Organization, Session) {
@@ -65,6 +68,53 @@ async fn fresh_database_bootstrap_is_atomic_and_single_use() {
     let first = store.get_or_init_server_keys().await.unwrap();
     let reopened = PgStore::connect(&url).await.unwrap();
     assert_eq!(first, reopened.get_or_init_server_keys().await.unwrap());
+    // Exercise both metadata query paths and recreation of the store handle.
+    let (owner, tenant) = if r1.is_ok() {
+        (a.id, oa.id)
+    } else {
+        (b.id, ob.id)
+    };
+    for record_format in [None, Some(VaultRecordFormat::StableGroupGraphV1)] {
+        let id = Uuid::new_v4();
+        let row = Vault {
+            id,
+            tenant_id: tenant,
+            owner_id: owner,
+            vault_type: VaultType::Personal,
+            record_format,
+            encrypted_name: None,
+            active_key_epoch: 1,
+            server_sequence: 0,
+            created_at: 1,
+            updated_at: 1,
+            deleted_at: None,
+        };
+        store
+            .create_vault(
+                &row,
+                &VaultMember {
+                    vault_id: id,
+                    user_id: owner,
+                    role: VaultRole::Owner,
+                    joined_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .find_vault_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .record_format,
+            record_format
+        );
+        let list = reopened.list_vaults_for_user(owner).await.unwrap();
+        let listed = list.iter().find(|(vault, _)| vault.id == id).unwrap();
+        assert_eq!(listed.0.record_format, record_format);
+    }
+
     assert!(reopened
         .complete_bootstrap(None, &a, &oa, &sa)
         .await
@@ -134,4 +184,40 @@ async fn singleton_migration_preserves_existing_settings_and_rejects_duplicates(
         }
         tx.rollback().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn record_format_migration_preserves_existing_legacy_vaults() {
+    let Ok(url) = std::env::var("SHELLUMI_TEST_DATABASE_URL") else {
+        assert!(std::env::var_os("SHELLUMI_REQUIRE_POSTGRES").is_none());
+        eprintln!("PostgreSQL acceptance skipped: SHELLUMI_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let store = PgStore::connect(&url).await.unwrap();
+    let mut tx = store.pool().begin().await.unwrap();
+    let schema = format!("format_upgrade_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!("SET LOCAL search_path TO {schema}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE TABLE vaults (id INTEGER PRIMARY KEY); INSERT INTO vaults VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261206000001_vault_record_format.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let old: bool = sqlx::query_scalar("SELECT stable_group_graph FROM vaults WHERE id = 1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!old);
+    tx.rollback().await.unwrap();
 }

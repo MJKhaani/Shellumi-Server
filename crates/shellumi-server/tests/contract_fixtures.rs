@@ -167,6 +167,7 @@ fn test_encrypted_envelope_and_vault_contract_fixtures() {
         name: Some("Engineering Vault".to_string()),
         encrypted_name: Some("enc_name_base64".to_string()),
         vault_type: "team".to_string(),
+        record_format: None,
     };
     let json = serde_json::to_string(&create_vault_req).expect("serialize create vault req");
     let de_vault_req: CreateVaultRequest =
@@ -178,6 +179,7 @@ fn test_encrypted_envelope_and_vault_contract_fixtures() {
         tenant_id,
         owner_id,
         vault_type: "team".to_string(),
+        record_format: None,
         encrypted_name: Some("enc_name_base64".to_string()),
         active_key_epoch: 1,
         server_sequence: 42,

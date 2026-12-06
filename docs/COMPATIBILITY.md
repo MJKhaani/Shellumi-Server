@@ -28,6 +28,7 @@ Clients query `/api/v1/capabilities` upon connecting to discover supported featu
     "delta_sync_v1",
     "websocket_notifications_v1",
     "team_sharing_v1",
+    "vault_record_format_fence_v1",
     "terminal_collab_v1"
   ],
   "supported_e2ee_suites": [
@@ -68,6 +69,29 @@ The table below maps Shellumi desktop client domain models (`crates/shellumi-cor
 | `CollabFrame` | `CollabFrame` | `/api/v1/collab/sessions/{id}/frames` | Encrypted keystrokes and PTY output. |
 
 ---
+
+### Opt-in stable group records
+
+Capability: `vault_record_format_fence_v1`. To opt in when creating a new vault, include
+`"record_format": "stable_group_graph_v1"` with the existing create fields. Create, list,
+and detail responses repeat this field for opted-in vaults; legacy responses omit it.
+The format is immutable and cannot be changed by PATCH. Existing vaults remain legacy.
+
+For opted-in vaults send `X-Shellumi-Record-Format: stable_group_graph_v1` once on
+every commit, changes page and snapshot (both the latest alias and the revision route).
+Fenced reads also require `X-Device-Id` for an active device owned by the authenticated
+member. Legacy vaults must omit the format header. Missing, duplicate or incompatible
+format acknowledgments are rejected with HTTP 409 `VAULT_RECORD_FORMAT_MISMATCH` for
+authorized callers. No members, roles or key-envelope scopes change.
+
+A `group_graph_v1` mutation stores one opaque group (including future client-owned
+parent and Windows/SSH identity links), addressed by a lowercase, hyphenated, non-nil
+UUID. Legacy `group` mutations are not allowed in an opted-in vault;
+`group_graph_v1` is not allowed in a legacy vault. Active records in opted-in vaults
+require a direct-DEK `aes256gcm_dek_v1` envelope at format version 1, with matching
+key epoch and no recovery KDF parameters. Clients, not the server, authenticate and
+validate the decrypted topology, identity links, and record ID. This server capability
+is a wire/storage fence, not proof a Desktop client supports the format.
 
 ## 4. Encrypted Envelope Specification
 

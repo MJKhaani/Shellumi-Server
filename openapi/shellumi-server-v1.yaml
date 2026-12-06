@@ -321,7 +321,7 @@ paths:
                 $ref: '#/components/schemas/VaultListResponse'
     post:
       summary: Create a vault
-      description: Creates a new encrypted personal or team vault.
+      description: Creates a new encrypted personal or team vault. Opt into an immutable record format only at creation; omission keeps the legacy format.
       security:
         - BearerAuth: []
       requestBody:
@@ -434,6 +434,7 @@ paths:
       security:
         - BearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
         - name: id
           in: path
           required: true
@@ -462,7 +463,7 @@ paths:
         '403':
           description: Forbidden or invalid device signature
         '409':
-          description: CAS revision conflict or idempotency conflict
+          description: CAS/idempotency conflict or VAULT_RECORD_FORMAT_MISMATCH
 
   /api/v1/vaults/{id}/changes:
     get:
@@ -471,6 +472,14 @@ paths:
       security:
         - BearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
+        - name: X-Device-Id
+          in: header
+          required: false
+          description: Required for stable_group_graph_v1 vaults.
+          schema:
+            type: string
+            format: uuid
         - name: id
           in: path
           required: true
@@ -493,12 +502,44 @@ paths:
           schema:
             type: integer
       responses:
+        '409':
+          description: VAULT_RECORD_FORMAT_MISMATCH
         '200':
           description: Changes feed
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChangeFeedResponse'
+
+  /api/v1/vaults/{id}/snapshots:
+    get:
+      summary: Get the latest full recovery snapshot
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: X-Device-Id
+          in: header
+          required: false
+          description: Required for stable_group_graph_v1 vaults.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Recovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotResponse'
+        '409':
+          description: VAULT_RECORD_FORMAT_MISMATCH
 
   /api/v1/vaults/{id}/snapshots/{revision}:
     get:
@@ -507,6 +548,14 @@ paths:
       security:
         - BearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
+        - name: X-Device-Id
+          in: header
+          required: false
+          description: Required for stable_group_graph_v1 vaults.
+          schema:
+            type: string
+            format: uuid
         - name: id
           in: path
           required: true
@@ -519,6 +568,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          description: VAULT_RECORD_FORMAT_MISMATCH
         '422':
           description: Requested revision is not the current watermark
         '200':
@@ -1090,6 +1141,15 @@ paths:
                 type: string
 
 components:
+  parameters:
+    VaultRecordFormatHeader:
+      name: X-Shellumi-Record-Format
+      in: header
+      required: false
+      description: Required exactly once with a matching value for opt-in vaults. Omit for legacy vaults.
+      schema:
+        type: string
+        enum: [stable_group_graph_v1]
   securitySchemes:
     BearerAuth:
       type: http
@@ -1473,6 +1533,10 @@ components:
     CreateVaultRequest:
       type: object
       properties:
+        record_format:
+          type: string
+          enum: [stable_group_graph_v1]
+          description: Immutable opt-in record format. Omitted for legacy vaults.
         name:
           type: string
           nullable: true
@@ -1504,6 +1568,10 @@ components:
         - created_at
         - updated_at
       properties:
+        record_format:
+          type: string
+          enum: [stable_group_graph_v1]
+          description: Immutable opt-in record format. Omitted for legacy vaults.
         vault_id:
           type: string
           format: uuid

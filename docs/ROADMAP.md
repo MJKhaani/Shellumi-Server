@@ -103,3 +103,9 @@ durable multi-process fanout,
 and comprehensive network and authorization tests remain outstanding.
 
 Phase 11 follow-up (TASK-024): deletion poll authorization, session-specific logout notifications, and transactional write and cached-retry authorization are implemented; final quality gates and CI remain pending. See [progress](PROGRESS.md#2026-11-19t050432z--task-024--postgresql-and-lint-verification).
+
+
+### Extended groups for server vaults
+
+- Server transport prerequisite: immutable opt-in `stable_group_graph_v1` and old-client data-route fencing in the existing v1 API.
+- Follow-up: connect Desktop record selection, authenticated epoch-key sync, transactional hierarchy reconciliation, and existing-vault export/import with mixed-client and multi-device validation.

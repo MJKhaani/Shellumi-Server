@@ -228,6 +228,27 @@ fn default_vault_type() -> String {
     "personal".to_string()
 }
 
+/// Capability advertised by servers that enforce an immutable vault record format.
+pub const VAULT_RECORD_FORMAT_FENCE_V1: &str = "vault_record_format_fence_v1";
+/// Request header that acknowledges the vault's opt-in record format.
+pub const RECORD_FORMAT_HEADER: &str = "x-shellumi-record-format";
+pub const GROUP_GRAPH_ENTITY_V1: &str = "group_graph_v1";
+
+/// Optional record format inside the existing v1 HTTP transport. Absence is legacy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultRecordFormat {
+    StableGroupGraphV1,
+}
+
+impl VaultRecordFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StableGroupGraphV1 => "stable_group_graph_v1",
+        }
+    }
+}
+
 /// Request payload for creating a new vault (`POST /api/v1/vaults`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateVaultRequest {
@@ -237,6 +258,8 @@ pub struct CreateVaultRequest {
     pub encrypted_name: Option<String>,
     #[serde(default = "default_vault_type")]
     pub vault_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_format: Option<VaultRecordFormat>,
 }
 
 /// Request payload for updating vault metadata (`PATCH /api/v1/vaults/{id}`).
@@ -253,6 +276,8 @@ pub struct VaultResponse {
     pub tenant_id: Uuid,
     pub owner_id: Uuid,
     pub vault_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_format: Option<VaultRecordFormat>,
     pub encrypted_name: Option<String>,
     pub active_key_epoch: u32,
     pub server_sequence: u64,
