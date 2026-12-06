@@ -49,6 +49,18 @@ pub enum DomainError {
     #[error("Client record format does not match this vault")]
     VaultRecordFormatMismatch,
 
+    #[error("The writing device needs a current stable team vault key envelope")]
+    InitialVaultKeyRequired,
+
+    #[error("This vault already has a key or encrypted records")]
+    InitialVaultKeyUnavailable,
+
+    #[error("A different key envelope already exists for this member device and epoch")]
+    MemberKeyEnvelopeConflict,
+
+    #[error("This vault requires the stable team key workflow")]
+    StableTeamKeyWorkflowRequired,
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -93,6 +105,9 @@ pub enum DomainError {
 
     #[error("Invalid cursor: {0}")]
     InvalidCursor(String),
+
+    #[error("Vault head changed: expected sequence {expected}, current sequence {actual}")]
+    StaleVaultHead { expected: u64, actual: u64 },
 
     #[error("Cursor has expired")]
     CursorExpired,

@@ -37,6 +37,77 @@ key epoch and no recovery KDF parameters. Clients, not the server, authenticate 
 validate the decrypted topology, identity links, and record ID. This server capability
 is a wire/storage fence, not proof a Desktop client supports the format.
 
+A server advertising `vault_head_cas_v1` requires a canonical `base_cursor`
+(`seq:0` at an empty head) for every new commit to a stable-group vault.
+The server compares the cursor under the same lock as the record update.
+Missing or malformed values return `400 INVALID_CURSOR`; a different head returns
+`409 STALE_VAULT_HEAD` without applying any mutations. Pull and revalidate the
+whole graph before preparing a new request. An exact authorized retry can still
+return its original acknowledgement, even when the head has advanced. The
+cursor is part of the idempotent request identity for new fenced commits.
+Legacy vaults do not acquire the new precondition.
+
+For a **team** vault using this record format, negotiate
+`stable_team_key_bootstrap_v1` before using
+`POST /api/v1/vaults/{id}/keys/initialize`. An active owner device sends
+`wrapped_dek`, `ephemeral_public_key`, and `device_signature` via Bearer auth,
+`X-Device-Id`, and the stable record-format header. All three fields are
+standard padded Base64. The Ed25519 signature covers the following byte
+concatenation: ASCII `shellumi-stable-team-key-bootstrap-v1` and one NUL byte,
+16 vault UUID bytes, 16 sending/receiving device UUID bytes, 60 wrapped bytes
+(12-byte nonce, 32-byte ciphertext, 16-byte tag), and 32 ephemeral key bytes.
+This uses the existing X25519/AES-GCM vault/epoch 1 key wrapping format.
+
+A first valid request returns 201; the same authorized device sending the same
+wrap gets 200, including after writes at epoch 1. Both return `vault_id` and
+`epoch: 1`. A different wrap, or first initialization after records exist,
+returns `409 INITIAL_VAULT_KEY_UNAVAILABLE`. Read back via the existing
+device-scoped `GET /keys/envelopes?epoch=1` route and verify local unwrap before
+enabling Desktop writes. A writing device without its current wrap receives
+`409 INITIAL_VAULT_KEY_REQUIRED`. Legacy upsert/rotation are not usable for
+stable-team vaults. Member-device key distribution and safe rotation are not
+part of this bootstrap. Legacy and stable-format **personal** vault key
+behavior is unchanged.
+
+
+### Stable team member-device key grant
+
+If capabilities include `stable_team_member_key_v1`, an enrolled owner or
+administrator who already has their own wrap can authorize one active member
+device via `POST /api/v1/vaults/{id}/keys/member-envelope`. Send Bearer auth,
+`X-Device-Id` for the sender, and `X-Shellumi-Record-Format: stable_group_graph_v1`.
+The recipient device must differ from the sender and belong to a current active
+member of this vault (including an accepted invite). Use the current vault epoch:
+
+```json
+{
+  "epoch": 1,
+  "recipient_device_id": "46f67b1a-4a84-4361-95a3-fab377eb786e",
+  "wrapped_dek": "<Base64 of 60 bytes>",
+  "ephemeral_public_key": "<Base64 of 32 bytes>",
+  "device_signature": "<Base64 of 64 Ed25519 signature bytes>"
+}
+```
+
+The signed preimage concatenates ASCII `shellumi-stable-team-member-key-v1`
+and one NUL byte, the 16 vault UUID bytes, the epoch as unsigned 32-bit
+big-endian, the 16 sending device UUID bytes, the 16 receiving device UUID bytes,
+the decoded 60 bytes of the wrap, and the decoded 32 ephemeral key bytes. Use the
+same X25519/AES-GCM key wrapping format as initialization. Bind it to the recipient's
+verified public key. The server receives no plaintext key.
+
+Returns 201 on the insert and 200 for the same authorized request repeated.
+Both responses return `vault_id`, `epoch`, and `recipient_device_id`. A
+different wrap or sender cannot replace an existing entry at that epoch
+(`409 MEMBER_KEY_ENVELOPE_CONFLICT`). Epoch mismatch uses the existing
+`STALE_KEY_EPOCH` / `FUTURE_KEY_EPOCH` codes; a sender without a wrap for its own
+device gets `409 INITIAL_VAULT_KEY_REQUIRED`. An inactive or non-member
+recipient is not enumerable through this route. The recipient retrieves its
+own row with the existing `GET /api/v1/vaults/{id}/keys/envelopes?epoch=1`
+(substitute the actual epoch). It must authenticate the fetched scope and open
+the wrap locally. Rotation, recovery of lost owner keys, and legacy format
+vaults are outside this grant protocol.
+
 ## 1. System & Health
 
 ### Health Liveness

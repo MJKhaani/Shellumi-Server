@@ -22,7 +22,7 @@ use shellumi_server_protocol::{
     CURRENT_PROTOCOL_VERSION,
 };
 use shellumi_server_store::{
-    compute_audit_hash, AnyStore, OrgRepository, UserRepository, VaultRepository,
+    compute_audit_hash, AnyStore, AuditRepository, OrgRepository, UserRepository, VaultRepository,
     GENESIS_AUDIT_HASH,
 };
 use shellumi_server_sync::SyncEngine;
@@ -1044,4 +1044,263 @@ async fn test_cryptographic_audit_log_hash_chaining() {
 
     let resp = ctx.app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn stable_team_grants_are_explicit_append_only_and_recipient_scoped() {
+    let ctx = setup_test_context().await;
+    let (recipient_user, recipient_token, recipient, recipient_key) =
+        create_user(&ctx, "grant_recipient", "grant_recipient@example.test").await;
+    let format = "stable_group_graph_v1";
+    let send = |method: &str, route: &str, token: &str, device: Uuid, body: Value| {
+        let req = Request::builder()
+            .method(method)
+            .uri(route)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Device-Id", device.to_string())
+            .header(shellumi_server_protocol::RECORD_FORMAT_HEADER, format)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        ctx.app.clone().oneshot(req)
+    };
+    async fn json(response: axum::response::Response) -> Value {
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    let owner = ctx.owner_device_id;
+    let create = send("POST", "/api/v1/vaults", &ctx.owner_token, owner,
+        serde_json::json!({"encrypted_name":"member grant fixture","vault_type":"team","record_format":format}),
+    ).await.unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let vault = json(create).await["vault_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let base = format!("/api/v1/vaults/{vault}");
+    let grant_route = format!("{base}/keys/member-envelope");
+    let wrap = BASE64_STANDARD.encode([9u8; 60]);
+    let ephemeral = BASE64_STANDARD.encode([7u8; 32]);
+    let grant = |sender, target, epoch, content: &str, key: &Ed25519KeyPair| {
+        // Independently construct the on-wire bytes; don't sign with the verifier's helper.
+        let mut preimage = b"shellumi-stable-team-member-key-v1\0".to_vec();
+        preimage.extend_from_slice(Uuid::as_bytes(&vault));
+        preimage.extend_from_slice(&u32::to_be_bytes(epoch));
+        preimage.extend_from_slice(Uuid::as_bytes(&sender));
+        preimage.extend_from_slice(Uuid::as_bytes(&target));
+        preimage.extend_from_slice(&BASE64_STANDARD.decode(content).unwrap());
+        preimage.extend_from_slice(&BASE64_STANDARD.decode(&ephemeral).unwrap());
+        serde_json::json!({"epoch":epoch,"recipient_device_id":target,"wrapped_dek":content,
+            "ephemeral_public_key":ephemeral,"device_signature":sign_message(key,&preimage)})
+    };
+    let request = grant(owner, recipient, 1, &wrap, &ctx.owner_keypair);
+    let route = format!("{base}/keys/initialize");
+    let used =
+        shellumi_server_crypto::initial_team_vault_key_preimage(vault, owner, &wrap, &ephemeral)
+            .unwrap();
+    let init = send("POST", &route, &ctx.owner_token, owner, serde_json::json!({
+        "wrapped_dek": wrap, "ephemeral_public_key":ephemeral, "device_signature": sign_message(&ctx.owner_keypair,&used)
+    })).await.unwrap();
+    assert_eq!(init.status(), StatusCode::CREATED);
+    assert_eq!(
+        send(
+            "POST",
+            &grant_route,
+            &ctx.owner_token,
+            owner,
+            request.clone()
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND,
+    );
+    let invite = send("POST", &format!("{base}/invites"), &ctx.owner_token, owner,
+        serde_json::json!({"role":"editor","recipient_email":"grant_recipient@example.test","ttl_secs":3600}),
+    ).await.unwrap();
+    assert_eq!(invite.status(), StatusCode::CREATED);
+    let accepted = send(
+        "POST",
+        "/api/v1/invites/accept",
+        &recipient_token,
+        recipient,
+        serde_json::json!({"invite_token":json(invite).await["invite_token"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let read = format!("{base}/keys/envelopes?epoch=1");
+    assert_eq!(
+        json(
+            send("GET", &read, &recipient_token, recipient, Value::Null)
+                .await
+                .unwrap()
+        )
+        .await["envelopes"],
+        serde_json::json!([])
+    );
+
+    let mut tampered = request.clone();
+    tampered["wrapped_dek"] = serde_json::json!(BASE64_STANDARD.encode([8u8; 60]));
+    let denied = send("POST", &grant_route, &ctx.owner_token, owner, tampered)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json(denied).await["error_code"], "INVALID_SIGNATURE");
+
+    let mut substituted = request.clone();
+    substituted["recipient_device_id"] = serde_json::json!(Uuid::new_v4());
+    let denied = send("POST", &grant_route, &ctx.owner_token, owner, substituted)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let future = grant(owner, recipient, 2, &wrap, &ctx.owner_keypair);
+    let denied = send("POST", &grant_route, &ctx.owner_token, owner, future)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(json(denied).await["error_code"], "FUTURE_KEY_EPOCH");
+
+    for expected in [StatusCode::CREATED, StatusCode::OK] {
+        let resp = send(
+            "POST",
+            &grant_route,
+            &ctx.owner_token,
+            owner,
+            request.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), expected);
+        assert_eq!(
+            json(resp).await,
+            serde_json::json!({"vault_id":vault,"epoch":1,"recipient_device_id":recipient})
+        );
+    }
+    let other = grant(
+        owner,
+        recipient,
+        1,
+        &BASE64_STANDARD.encode([8u8; 60]),
+        &ctx.owner_keypair,
+    );
+    let denied = send("POST", &grant_route, &ctx.owner_token, owner, other)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json(denied).await["error_code"],
+        "MEMBER_KEY_ENVELOPE_CONFLICT"
+    );
+    let denied = send(
+        "POST",
+        &grant_route,
+        &recipient_token,
+        recipient,
+        grant(recipient, owner, 1, &wrap, &recipient_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let saved = json(
+        send("GET", &read, &recipient_token, recipient, Value::Null)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(saved["envelopes"][0]["wrapped_dek"], wrap);
+    assert_eq!(saved["envelopes"][0]["sender_device_id"], owner.to_string());
+    assert_eq!(
+        saved["envelopes"][0]["recipient_device_id"],
+        recipient.to_string()
+    );
+    let audit = ctx.store.list_audit_events(vault, 20, 0).await.unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|event| event.action == "keys.grant_member_device")
+            .count(),
+        1
+    );
+
+    // An enrolled Administrator can grant the same active epoch; a Viewer cannot.
+    ctx.store
+        .add_vault_member(&shellumi_server_domain::VaultMember {
+            vault_id: vault,
+            user_id: recipient_user,
+            role: VaultRole::Administrator,
+            joined_at: 0,
+        })
+        .await
+        .unwrap();
+    let (viewer_user, viewer_token, viewer_device, viewer_key) =
+        create_user(&ctx, "grant_viewer", "grant_viewer@example.test").await;
+    ctx.store
+        .add_vault_member(&shellumi_server_domain::VaultMember {
+            vault_id: vault,
+            user_id: viewer_user,
+            role: VaultRole::Viewer,
+            joined_at: 0,
+        })
+        .await
+        .unwrap();
+    let delegated = send(
+        "POST",
+        &grant_route,
+        &recipient_token,
+        recipient,
+        grant(recipient, viewer_device, 1, &wrap, &recipient_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delegated.status(), StatusCode::CREATED);
+    let viewer_read = json(
+        send("GET", &read, &viewer_token, viewer_device, Value::Null)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        viewer_read["envelopes"][0]["sender_device_id"],
+        recipient.to_string()
+    );
+    let denied = send(
+        "POST",
+        &grant_route,
+        &viewer_token,
+        viewer_device,
+        grant(viewer_device, owner, 1, &wrap, &viewer_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let owner_read = json(
+        send("GET", &read, &ctx.owner_token, owner, Value::Null)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(owner_read["envelopes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        owner_read["envelopes"][0]["recipient_device_id"],
+        owner.to_string()
+    );
+
+    ctx.store
+        .remove_vault_member(vault, recipient_user)
+        .await
+        .unwrap();
+    let revoked = send("POST", &grant_route, &ctx.owner_token, owner, request)
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
+    let revoked = send("GET", &read, &recipient_token, recipient, Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
 }

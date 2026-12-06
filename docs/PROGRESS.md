@@ -1665,3 +1665,94 @@ This journal records every increment, decision, test execution, and verification
 - Known limitations / failed attempts: No in-place vault conversion, no Desktop interoperability claim, no client graph decode or credential transport added by the server fence.
 - Next precise step: Run exact-head PR and PostgreSQL acceptance CI, then integrate client graph/epoch path and validate synchronized parent/Windows identity links across devices.
 - Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:19:00Z — TASK-113 — Guard stable-group writes with a vault head precondition
+- Status: planned
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Two independently validated edits at one fenced head cannot jointly invalidate group references. Only one can apply; retrying its exact request is safe.
+- Implementation / files changed: Compare the base cursor under the same storage lock/transaction as commit. Keep the legacy path unchanged. Advertise the stronger guarantee explicitly.
+- Data migration or API compatibility: No migration; new fenced commits require a canonical base cursor, and existing cursorless exact retries can still recover cached acknowledgements.
+- Security / privacy review: Validate only authenticated, opaque commit metadata; never inspect plaintext graph records.
+- Tests added: Planned signed HTTP rejection/retry, real concurrent PostgreSQL compare-and-set, and unchanged legacy behavior.
+- Verification executed: Pending.
+- Known limitations / failed attempts: Key bootstrap and Desktop authoring are separate; client validates actual graph links.
+- Next precise step: Wire the vault-head precondition through the store and API.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:22:00Z — TASK-113 — Implemented transactional fenced head checks
+- Status: in_progress
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Serialize independently validated fenced graph edits without decrypting them.
+- Implementation / files changed: Protocol capability, API error mapping, idempotency hashing, shared cursor parser, in-memory and PostgreSQL stores, API and compatibility documentation.
+- Data migration or API compatibility: No schema changes; legacy request hashing and base behavior unchanged. Fenced callers need capability negotiation before authoring.
+- Security / privacy review: Head check follows membership/device and exact retry validation, and runs under the commit lock. No plaintext graph data or secrets are accepted.
+- Tests added: stable_group_records_require_explicit_format_on_every_data_route and assert_fenced_postgres_head_is_atomic (called from fresh_database_bootstrap_is_atomic_and_single_use).
+- Verification executed: Pending below.
+- Known limitations / failed attempts: This does not implement a transactional first device key envelope, Desktop editing, or a post-rotation history bridge.
+- Next precise step: Verify formatter, lint, signed fixture, and Postgres contention behavior.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:24:00Z — TASK-113 — Signed API regression verified locally
+- Status: partial
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Verify stale independent edits do not write and only an exact authorized retry returns the existing acknowledgement.
+- Implementation / files changed: Completed server and fixture changes documented above.
+- Data migration or API compatibility: None added; signed mutation envelope unchanged. Legacy vaults remain cursor-optional. Historical fenced commits that supplied a cursor before enforcement may need reconciliation by reading the feed rather than retrying.
+- Security / privacy review: No graph plaintext or real credentials; test uses a generated signing key and synthetic ciphertext.
+- Tests added: Signed HTTP test covers missing/malformed cursor, stale edit, same-request ACK, and changed-cursor rejection. Two separate fixture devices race through independent PostgreSQL pools in the database test.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings (pre-existing manifest dependency notices); cargo test --offline --locked -p shellumi-server --test sync_and_vaults stable_group_records_require_explicit_format_on_every_data_route: 1 passed, 0 failed. PostgreSQL and full hosted matrix pending.
+- Known limitations / failed attempts: Fixed a fixture borrow reported by the initial Clippy run. This change is not end-to-end Desktop authoring.
+- Next precise step: Run hosted CI including actual PostgreSQL contention, then implement safe key bootstrap and client writer.
+- Issue / PR / CI evidence: Pending draft review.
+
+## 2026-12-06T14:57:00Z — TASK-114 — Bootstrap a fresh shared vault key
+- Status: planned
+- Baseline / commit: 8111fe21025ce6628354019ff0fbcc018e19d844
+- Objective and acceptance criteria: Device-signed initial wrap for the active owner of an empty stable-group team vault; atomic first-write wins, identical retry succeeds, all replacement attempts fail.
+- Implementation / files changed: Plan capability, signed first-key API, locked storage operation, and deny legacy overwrite/rotation routes for this format.
+- Data migration or API compatibility: No schema migration; legacy record formats unchanged.
+- Security / privacy review: No DEK or wrapping private key transits Server. Check active membership/device inside the write lock.
+- Tests added: Planned signed HTTP authorization and content binding, and concurrent PostgreSQL first-write test.
+- Verification executed: Pending.
+- Known limitations / failed attempts: This does not implement invitation key distribution, safe rotation, or a device-side editor.
+- Next precise step: Implement bounded signed request and atomic store.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T15:02:00Z — TASK-114 — Implemented and exercised first-device bootstrap
+- Status: partial
+- Baseline / commit: 8111fe21025ce6628354019ff0fbcc018e19d844
+- Objective and acceptance criteria: An authorized active owner device prepares the only initial epoch-one key wrap, can retry it without replacement, and needs its current wrap to commit.
+- Implementation / files changed: New typed endpoint, wire capability, signature verifier, memory and PostgreSQL implementations, legacy route fences, OpenAPI and supporting docs.
+- Data migration or API compatibility: No schema migration. New guarded behavior applies only to stable-format team vaults; legacy and stable-format personal key APIs are unchanged.
+- Security / privacy review: Encrypted key bytes are bounded and verified against an Ed25519 device signature; only the same calling recipient can retry. The database serializes bootstrap versus commits. No plaintext DEKs or production credentials are used.
+- Tests added: stable_group_records_require_explicit_format_on_every_data_route tests exact replay, wrong signature/vault/device, current-wrap requirement, and disabled legacy writes. PostgreSQL test fresh_database_bootstrap_is_atomic_and_single_use exercises two enrolled fixture devices racing, denied overwrite/nonholder commit/revoked retry.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings; cargo test --offline --locked -p shellumi-server --test sync_and_vaults (9 passed). Actual hosted PostgreSQL and full CI pending.
+- Known limitations / failed attempts: Secure invitation wrapping for other devices, rotation and Desktop wiring are not implemented here.
+- Next precise step: Verify the hosted PostgreSQL race, then add client and member key support.
+- Issue / PR / CI evidence: Pending draft.
+
+## 2026-12-06T15:36:00Z — TASK-115 — Deliver stable team keys to explicitly selected member devices
+- Status: planned
+- Baseline / commit: 5ab3c2b0119c82085be4d814ec5d56083702c4be
+- Objective and acceptance criteria: An active owner or administrator with a current envelope may add one signed current-epoch opaque wrap for an active member's enrolled device. A conflicting request never replaces a wrap; authorized exact retry returns success.
+- Implementation / files changed: Add capability and request, device-bound signing preimage, API dispatch, serialized memory and PostgreSQL writes with same-transaction audit, and operational docs.
+- Data migration or API compatibility: No migration. Existing stable initialization, legacy workflows, and recipient-scoped retrieval retain their contracts.
+- Security / privacy review: Check current epoch, both live users/devices/memberships, sender role and held wrap under the vault write lock. No plaintext DEKs.
+- Tests added: Planned signed HTTP authorization and substitution scenarios, concurrent PostgreSQL append-only conflict/retry.
+- Verification executed: Pending.
+- Known limitations / failed attempts: No stable-key rotation, client connection, or release in this server slice.
+- Next precise step: Implement the server contract and storage guards.
+- Issue / PR / CI evidence: Pending parent review.
+
+## 2026-12-06T15:41:01Z — TASK-115 — Signed member-device grant implemented and locally verified
+- Status: partial
+- Baseline / commit: 5ab3c2b0119c82085be4d814ec5d56083702c4be
+- Objective and acceptance criteria: Signed, append-only grant for a current member device; no overwrite or repeat audit on authorized exact retry.
+- Implementation / files changed: New guarded wire endpoint, storage transaction, audit boundary, signing preimage, compatibility and security docs. New write and audit share the vault lock; the existing audit path takes the same lock for chain consistency.
+- Data migration or API compatibility: No schema migration or legacy clients' key workflow changes. Stable bootstrap remains separate.
+- Security / privacy review: Bound both devices and the active epoch; authorize under claim/device/membership/account checks; no DEK or ciphertext content in audit. Revocation blocks further service access, not possession of prior keys.
+- Tests added: stable_team_grants_are_explicit_append_only_and_recipient_scoped; assert_member_key_append_is_atomic under the mandatory fresh_database_bootstrap_is_atomic_and_single_use PostgreSQL case.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings, cargo test --offline --locked --workspace --all-features (101 successful harness outcomes, five PostgreSQL-dependent cases returned early with no configured database), cargo test --offline --locked --doc --workspace, cargo build --offline --locked --workspace --all-features; OpenAPI parsed and schema reference verified with PyYAML. Cargo audit unavailable in this workspace. Actual hosted PostgreSQL, CI container build, and cross-repo client integration are pending.
+- Known limitations / failed attempts: Rotation, recovery of lost keys, and client-side key verification are independent of this server route.
+- Next precise step: Open the server draft/trigger required hosted CI and integrate the client against the verified wire fixture.
+- Issue / PR / CI evidence: Pending parent publication.

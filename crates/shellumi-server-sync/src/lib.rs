@@ -272,10 +272,15 @@ impl<S: Store> SyncEngine<S> {
         enforce_record_format(&vault, format)?;
         let stable_groups = vault.record_format == Some(VaultRecordFormat::StableGroupGraphV1);
 
-        // Idempotency check: compute SHA-256 digest of request mutation payload
-        let mutations_bytes =
-            serde_json::to_vec(&req.mutations).map_err(|e| DomainError::Internal(e.to_string()))?;
-        let request_hash = hex::encode(Sha256::digest(&mutations_bytes));
+        // With a fenced base, changing the cursor is a different request. Keep the
+        // old hash for legacy traffic and historical cursorless exact retries.
+        let request_bytes = if stable_groups && req.base_cursor.is_some() {
+            serde_json::to_vec(&(&req.base_cursor, &req.mutations))
+        } else {
+            serde_json::to_vec(&req.mutations)
+        }
+        .map_err(|e| DomainError::Internal(e.to_string()))?;
+        let request_hash = hex::encode(Sha256::digest(&request_bytes));
 
         if let Some(idem) = self
             .store
@@ -375,10 +380,6 @@ impl<S: Store> SyncEngine<S> {
                     .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             }
         }
-
-        let mutations_bytes =
-            serde_json::to_vec(&req.mutations).map_err(|e| DomainError::Internal(e.to_string()))?;
-        let request_hash = hex::encode(Sha256::digest(&mutations_bytes));
 
         self.store
             .apply_commit_batch(req.vault_id, device_id, &req, &request_hash)

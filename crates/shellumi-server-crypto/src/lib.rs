@@ -53,6 +53,81 @@ pub enum CryptoError {
     KeyGen(String),
 }
 
+/// Bind an epoch-one self-wrap to this vault and this enrolled signing device.
+pub fn initial_team_vault_key_preimage(
+    vault_id: Uuid,
+    device_id: Uuid,
+    wrapped_dek: &str,
+    ephemeral_key: &str,
+) -> Result<Vec<u8>, CryptoError> {
+    // AES-GCM: 12-byte nonce, 32-byte DEK, 16-byte tag.
+    if wrapped_dek.len() != 80 || ephemeral_key.len() != 44 {
+        return Err(CryptoError::KeyGen(
+            "Invalid initial key envelope length".into(),
+        ));
+    }
+    let decode = |encoded| {
+        BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| CryptoError::KeyGen("Invalid initial key envelope encoding".into()))
+    };
+    let wrapped = decode(wrapped_dek)?;
+    let ephemeral = decode(ephemeral_key)?;
+    if wrapped.len() != 60 || ephemeral.len() != 32 || ephemeral.iter().all(|byte| *byte == 0) {
+        return Err(CryptoError::KeyGen(
+            "Invalid initial key envelope shape".into(),
+        ));
+    }
+    let mut result = b"shellumi-stable-team-key-bootstrap-v1\0".to_vec();
+    result.extend_from_slice(vault_id.as_bytes());
+    result.extend_from_slice(device_id.as_bytes());
+    result.extend_from_slice(&wrapped);
+    result.extend_from_slice(&ephemeral);
+    Ok(result)
+}
+
+/// Bind a member key grant to the vault, active epoch, and both enrolled devices.
+pub fn member_device_key_preimage(
+    vault: Uuid,
+    epoch: u32,
+    sender: Uuid,
+    recipient: Uuid,
+    wrapped_dek: &str,
+    ephemeral_key: &str,
+) -> Result<Vec<u8>, CryptoError> {
+    if vault.is_nil() || epoch == 0 || sender.is_nil() || recipient.is_nil() || sender == recipient
+    {
+        return Err(CryptoError::KeyGen(
+            "Invalid member key envelope scope".into(),
+        ));
+    }
+    if wrapped_dek.len() != 80 || ephemeral_key.len() != 44 {
+        return Err(CryptoError::KeyGen(
+            "Invalid member key envelope length".into(),
+        ));
+    }
+    let decode = |encoded| {
+        BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| CryptoError::KeyGen("Invalid member key envelope encoding".into()))
+    };
+    let wrapped = decode(wrapped_dek)?;
+    let ephemeral = decode(ephemeral_key)?;
+    if wrapped.len() != 60 || ephemeral.len() != 32 || ephemeral.iter().all(|byte| *byte == 0) {
+        return Err(CryptoError::KeyGen(
+            "Invalid member key envelope shape".into(),
+        ));
+    }
+    let mut result = b"shellumi-stable-team-member-key-v1\0".to_vec();
+    result.extend_from_slice(vault.as_bytes());
+    result.extend_from_slice(&epoch.to_be_bytes());
+    result.extend_from_slice(sender.as_bytes());
+    result.extend_from_slice(recipient.as_bytes());
+    result.extend_from_slice(&wrapped);
+    result.extend_from_slice(&ephemeral);
+    Ok(result)
+}
+
 /// Generates unambiguous length-prefixed binary preimage encoding for a mutation signature.
 #[allow(clippy::too_many_arguments)]
 pub fn canonical_mutation_preimage_bytes(

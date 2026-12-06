@@ -21,10 +21,11 @@ use shellumi_server_protocol::{
     CollabParticipantListResponse, CollabPollQuery, CollabPollResponse, CollabSessionListResponse,
     CommitBatchRequest, CreateCollabSessionRequest, CreateInviteRequest, CreateVaultRequest,
     DeviceChallengeRequest, EnrollParticipantRequest, ErrorResponse, GrantControlRequest,
-    HealthResponse, LoginRequest, LogoutRequest, PublishKeyEnvelopesRequest, RefreshTokenRequest,
-    RegisterDeviceRequest, RotateKeyEpochRequest, SendCollabFrameRequest, ServerLimits,
-    UpdateVaultRequest, VaultWatermark, WsClientMessage, WsServerMessage, CURRENT_PROTOCOL_VERSION,
-    MIN_PROTOCOL_VERSION,
+    GrantMemberDeviceKeyRequest, GrantMemberDeviceKeyResponse, HealthResponse,
+    InitializeTeamVaultKeyRequest, LoginRequest, LogoutRequest, PublishKeyEnvelopesRequest,
+    RefreshTokenRequest, RegisterDeviceRequest, RotateKeyEpochRequest, SendCollabFrameRequest,
+    ServerLimits, UpdateVaultRequest, VaultWatermark, WsClientMessage, WsServerMessage,
+    CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 use shellumi_server_store::{
     AnyStore, DeviceRepository, PgStore, SettingsRepository, UserRepository, VaultRepository,
@@ -418,6 +419,14 @@ pub fn create_router_with_auth_and_sync(
             get(get_key_envelopes_handler).post(publish_key_envelopes_handler),
         )
         .route(
+            "/api/v1/vaults/:id/keys/initialize",
+            post(initialize_team_key_handler),
+        )
+        .route(
+            "/api/v1/vaults/:id/keys/member-envelope",
+            post(grant_member_device_key_handler),
+        )
+        .route(
             "/api/v1/vaults/:id/keys/epochs",
             post(rotate_key_epoch_handler),
         )
@@ -606,6 +615,9 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
         "websocket_notifications_v1".to_string(),
         "team_sharing_v1".to_string(),
         shellumi_server_protocol::VAULT_RECORD_FORMAT_FENCE_V1.to_string(),
+        shellumi_server_protocol::VAULT_HEAD_CAS_V1.to_string(),
+        shellumi_server_protocol::STABLE_TEAM_KEY_BOOTSTRAP_V1.to_string(),
+        shellumi_server_protocol::STABLE_TEAM_MEMBER_KEY_V1.to_string(),
     ];
     if state.config.collab_enabled {
         supported_features.push("terminal_collab_v1".to_string());
@@ -1803,6 +1815,100 @@ pub struct KeyEnvelopesQuery {
     pub epoch: Option<u32>,
 }
 
+async fn initialize_team_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<Uuid>,
+    Json(req): Json<InitializeTeamVaultKeyRequest>,
+) -> impl IntoResponse {
+    let result = async {
+        let claims = extract_auth_claims(&state.auth, &headers).await?;
+        let device = extract_device_id(&headers)?;
+        if requested_record_format(&headers)
+            != Some(shellumi_server_protocol::VaultRecordFormat::StableGroupGraphV1.as_str())
+        {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        state
+            .sync
+            .initialize_team_key(claims.sub, device, vault_id, req)
+            .await
+    }
+    .await;
+    match result {
+        Ok(created) => {
+            if created {
+                tracing::info!(%vault_id, "Initialized stable team vault key envelope");
+            }
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(serde_json::json!({"vault_id": vault_id, "epoch": 1})),
+            )
+        }
+        Err(err) => {
+            let (status, response) = map_domain_error(err);
+            (status, Json(serde_json::to_value(response.0).unwrap()))
+        }
+    }
+}
+
+async fn grant_member_device_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<Uuid>,
+    Json(req): Json<GrantMemberDeviceKeyRequest>,
+) -> impl IntoResponse {
+    let response = GrantMemberDeviceKeyResponse {
+        vault_id,
+        epoch: req.epoch,
+        recipient_device_id: req.recipient_device_id,
+    };
+    let result = async {
+        let claims = extract_auth_claims(&state.auth, &headers).await?;
+        let device = extract_device_id(&headers)?;
+        if requested_record_format(&headers)
+            != Some(shellumi_server_protocol::VaultRecordFormat::StableGroupGraphV1.as_str())
+        {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        state
+            .sync
+            .grant_member_device_key(claims.sub, device, vault_id, req)
+            .await
+    }
+    .await;
+    match result {
+        Ok(created) => {
+            if created {
+                if let Ok(Some(vault)) = state.store.find_vault_by_id(vault_id).await {
+                    state
+                        .broadcast_sync_event(SyncEvent::VaultChanged {
+                            vault_id,
+                            latest_sequence: vault.server_sequence,
+                            notification_id: Uuid::new_v4(),
+                        })
+                        .await;
+                }
+            }
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(serde_json::to_value(response).unwrap()))
+        }
+        Err(err) => {
+            let (status, response) = map_domain_error(err);
+            (status, Json(serde_json::to_value(response.0).unwrap()))
+        }
+    }
+}
+
 async fn publish_key_envelopes_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2477,6 +2583,19 @@ fn map_domain_error(err: DomainError) -> (StatusCode, Json<ErrorResponse>) {
         DomainError::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
         DomainError::PermissionDenied(_) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
         DomainError::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+        DomainError::InitialVaultKeyRequired => {
+            (StatusCode::CONFLICT, "INITIAL_VAULT_KEY_REQUIRED")
+        }
+        DomainError::InitialVaultKeyUnavailable => {
+            (StatusCode::CONFLICT, "INITIAL_VAULT_KEY_UNAVAILABLE")
+        }
+        DomainError::MemberKeyEnvelopeConflict => {
+            (StatusCode::CONFLICT, "MEMBER_KEY_ENVELOPE_CONFLICT")
+        }
+        DomainError::StableTeamKeyWorkflowRequired => {
+            (StatusCode::CONFLICT, "STABLE_TEAM_KEY_WORKFLOW_REQUIRED")
+        }
+        DomainError::StaleVaultHead { .. } => (StatusCode::CONFLICT, "STALE_VAULT_HEAD"),
         DomainError::VaultRecordFormatMismatch => {
             (StatusCode::CONFLICT, "VAULT_RECORD_FORMAT_MISMATCH")
         }

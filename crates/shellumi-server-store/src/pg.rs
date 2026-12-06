@@ -18,10 +18,11 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
-    compute_audit_hash, AuditRepository, CollabRepository, DeviceRepository, InMemoryStore,
-    InviteRepository, KeyEnvelopeRepository, OrgRepository, SessionRepository, SettingsRepository,
-    Store, SyncRepository, UserRepository, VaultRepository, GENESIS_AUDIT_HASH,
-    SERVER_SETTINGS_SINGLETON_ID,
+    compute_audit_hash, member_key_audit, verify_fenced_base_cursor, verify_initial_team_key,
+    verify_member_key_epoch, verify_member_key_scope, AuditRepository, CollabRepository,
+    DeviceRepository, InMemoryStore, InviteRepository, KeyEnvelopeRepository, OrgRepository,
+    SessionRepository, SettingsRepository, Store, SyncRepository, UserRepository, VaultRepository,
+    GENESIS_AUDIT_HASH, SERVER_SETTINGS_SINGLETON_ID,
 };
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -1525,9 +1526,217 @@ impl InviteRepository for PgStore {
 
 #[async_trait]
 impl KeyEnvelopeRepository for PgStore {
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        verify_initial_team_key(envelope)?;
+        let mut tx = self.pool.begin().await.map_err(map_db_error)?;
+        let vault = sqlx::query(
+            "SELECT vault_type, stable_group_graph, active_key_epoch, server_sequence FROM vaults
+             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(envelope.vault_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        let device = sqlx::query("SELECT user_id, revoked_at FROM devices WHERE id = $1 FOR SHARE")
+            .bind(envelope.sender_device_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_db_error)?
+            .ok_or(DomainError::DeviceNotFound)?;
+        if device.get::<Uuid, _>("user_id") != owner {
+            return Err(DomainError::PermissionDenied(
+                "Device does not belong to the caller".into(),
+            ));
+        }
+        if device.get::<Option<i64>, _>("revoked_at").is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        let role: String = sqlx::query_scalar(
+            "SELECT role FROM vault_members WHERE vault_id = $1 AND user_id = $2 FOR SHARE",
+        )
+        .bind(envelope.vault_id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        if role != "owner" {
+            return Err(DomainError::PermissionDenied(
+                "Only a vault owner can initialize its key".into(),
+            ));
+        }
+        if !vault.get::<bool, _>("stable_group_graph")
+            || vault.get::<String, _>("vault_type") != "team"
+        {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        if vault.get::<i32, _>("active_key_epoch") != 1 {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        let exact: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = 1
+             AND recipient_device_id = $2 AND sender_device_id = $2 AND wrapped_dek = $3
+             AND key_agreement_ephemeral_pk IS NOT DISTINCT FROM $4)",
+        )
+        .bind(envelope.vault_id)
+        .bind(envelope.sender_device_id)
+        .bind(&envelope.wrapped_dek)
+        .bind(&envelope.key_agreement_ephemeral_pk)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        if exact {
+            return Ok(false);
+        }
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1)",
+        )
+        .bind(envelope.vault_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        if occupied || vault.get::<i64, _>("server_sequence") != 0 {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        sqlx::query(
+            "INSERT INTO vault_key_envelopes
+             (vault_id, epoch, recipient_device_id, sender_device_id, wrapped_dek, key_agreement_ephemeral_pk, created_at)
+             VALUES ($1, 1, $2, $2, $3, $4, $5)",
+        )
+        .bind(envelope.vault_id).bind(envelope.sender_device_id)
+        .bind(&envelope.wrapped_dek).bind(&envelope.key_agreement_ephemeral_pk)
+        .bind(to_timestamptz(envelope.created_at))
+        .execute(&mut *tx).await.map_err(map_db_error)?;
+        tx.commit().await.map_err(map_db_error)?;
+        Ok(true)
+    }
+
+    async fn grant_member_device_key(
+        &self,
+        caller: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        verify_member_key_scope(envelope)?;
+        let mut tx = self.pool.begin().await.map_err(map_db_error)?;
+        let vault = sqlx::query(
+            "SELECT tenant_id, vault_type, stable_group_graph, active_key_epoch FROM vaults
+             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(envelope.vault_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        let sender_role: String = sqlx::query_scalar(
+            "SELECT role FROM vault_members WHERE vault_id = $1 AND user_id = $2 FOR SHARE",
+        )
+        .bind(envelope.vault_id)
+        .bind(caller)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        if !matches!(sender_role.as_str(), "owner" | "administrator") {
+            return Err(DomainError::PermissionDenied(
+                "Only owners and administrators can grant a member device key".into(),
+            ));
+        }
+        let sender: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT revoked_at FROM devices WHERE id = $1 AND user_id = $2 FOR SHARE",
+        )
+        .bind(envelope.sender_device_id)
+        .bind(caller)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        match sender {
+            None => return Err(DomainError::NotFound),
+            Some(Some(_)) => return Err(DomainError::DeviceRevoked),
+            Some(None) => (),
+        }
+        let recipient: Uuid = sqlx::query_scalar(
+            "SELECT d.user_id FROM devices d JOIN vault_members vm ON (vm.user_id = d.user_id)
+             WHERE d.id = $1 AND d.revoked_at IS NULL AND vm.vault_id = $2 FOR SHARE OF d, vm",
+        )
+        .bind(envelope.recipient_device_id)
+        .bind(envelope.vault_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        let active: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE is_active AND (id = $1 OR id = $2) FOR SHARE",
+        )
+        .bind(caller)
+        .bind(recipient)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        if !(active.contains(&caller) && active.contains(&recipient)) {
+            return Err(DomainError::NotFound);
+        }
+        if !vault.get::<bool, _>("stable_group_graph")
+            || vault.get::<String, _>("vault_type") != "team"
+        {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        let active_epoch = vault.get::<i32, _>("active_key_epoch");
+        verify_member_key_epoch(envelope.epoch, active_epoch as u32)?;
+        let sender_has_wrap: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = $2 AND recipient_device_id = $3)",
+        ).bind(envelope.vault_id).bind(active_epoch).bind(envelope.sender_device_id)
+            .fetch_one(&mut *tx).await.map_err(map_db_error)?;
+        if !sender_has_wrap {
+            return Err(DomainError::InitialVaultKeyRequired);
+        }
+        let existing: Option<bool> = sqlx::query_scalar(
+            "SELECT sender_device_id = $4 AND wrapped_dek = $5 AND key_agreement_ephemeral_pk IS NOT DISTINCT FROM $6
+             FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = $2 AND recipient_device_id = $3",
+        ).bind(envelope.vault_id).bind(active_epoch).bind(envelope.recipient_device_id)
+            .bind(envelope.sender_device_id).bind(&envelope.wrapped_dek)
+            .bind(&envelope.key_agreement_ephemeral_pk)
+            .fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+        match existing {
+            Some(true) => return Ok(false),
+            Some(false) => return Err(DomainError::MemberKeyEnvelopeConflict),
+            None => (),
+        }
+        sqlx::query(
+            "INSERT INTO vault_key_envelopes
+             (vault_id, epoch, recipient_device_id, sender_device_id, wrapped_dek, key_agreement_ephemeral_pk, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        ).bind(envelope.vault_id).bind(active_epoch).bind(envelope.recipient_device_id)
+            .bind(envelope.sender_device_id).bind(&envelope.wrapped_dek)
+            .bind(&envelope.key_agreement_ephemeral_pk).bind(to_timestamptz(envelope.created_at))
+            .execute(&mut *tx).await.map_err(map_db_error)?;
+        append_pg_audit_event(
+            &mut tx,
+            &mut member_key_audit(vault.get("tenant_id"), caller, envelope),
+        )
+        .await?;
+        tx.commit().await.map_err(map_db_error)?;
+        Ok(true)
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
 
+        let mut vault_ids: Vec<_> = envelopes.iter().map(|env| env.vault_id).collect();
+        vault_ids.sort_unstable();
+        vault_ids.dedup();
+        for vault_id in vault_ids {
+            let restricted: Option<bool> = sqlx::query_scalar(
+                "SELECT stable_group_graph AND vault_type = 'team' FROM vaults WHERE id = $1 FOR SHARE"
+            ).bind(vault_id).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+            if restricted == Some(true) {
+                return Err(DomainError::StableTeamKeyWorkflowRequired);
+            }
+        }
         for env in envelopes {
             sqlx::query(
                 r#"
@@ -1639,72 +1848,86 @@ impl KeyEnvelopeRepository for PgStore {
 // AuditRepository
 // ---------------------------------------------------------------------------
 
+// Caller must hold the vault write lock; this serializes the empty-chain case too.
+async fn append_pg_audit_event(
+    connection: &mut sqlx::PgConnection,
+    event: &mut AuditEvent,
+) -> Result<(), DomainError> {
+    let pred_row = sqlx::query(
+        "SELECT event_hash FROM audit_events WHERE vault_id = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE"
+    )
+    .bind(event.vault_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(map_db_error)?;
+
+    let pred_hash = pred_row
+        .map(|r| r.get::<String, _>("event_hash"))
+        .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
+
+    event.predecessor_hash = pred_hash;
+
+    let details_val = event
+        .details
+        .as_ref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO audit_events (vault_id, tenant_id, actor_user_id, actor_device_id, action, target_type, target_id, details, predecessor_hash, event_hash, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        RETURNING id
+        "#
+    )
+    .bind(event.vault_id)
+    .bind(event.tenant_id)
+    .bind(event.actor_user_id)
+    .bind(event.actor_device_id)
+    .bind(&event.action)
+    .bind(&event.target_type)
+    .bind(&event.target_id)
+    .bind(details_val)
+    .bind(&event.predecessor_hash)
+    .bind("PENDING")
+    .bind(to_timestamptz(event.created_at))
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(map_db_error)?;
+
+    let assigned_id: i64 = row.get("id");
+    event.id = assigned_id;
+    event.event_hash = compute_audit_hash(
+        event.id,
+        event.vault_id,
+        event.actor_user_id,
+        &event.action,
+        &event.target_type,
+        &event.target_id,
+        &event.predecessor_hash,
+        event.created_at,
+    );
+
+    sqlx::query("UPDATE audit_events SET event_hash = $1 WHERE id = $2")
+        .bind(&event.event_hash)
+        .bind(event.id)
+        .execute(&mut *connection)
+        .await
+        .map_err(map_db_error)?;
+
+    Ok(())
+}
+
 #[async_trait]
 impl AuditRepository for PgStore {
     async fn append_audit_event(&self, event: &mut AuditEvent) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
-
-        let pred_row = sqlx::query(
-            "SELECT event_hash FROM audit_events WHERE vault_id = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE"
-        )
-        .bind(event.vault_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_db_error)?;
-
-        let pred_hash = pred_row
-            .map(|r| r.get::<String, _>("event_hash"))
-            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
-
-        event.predecessor_hash = pred_hash;
-
-        let details_val = event
-            .details
-            .as_ref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-
-        let row = sqlx::query(
-            r#"
-            INSERT INTO audit_events (vault_id, tenant_id, actor_user_id, actor_device_id, action, target_type, target_id, details, predecessor_hash, event_hash, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            RETURNING id
-            "#
-        )
-        .bind(event.vault_id)
-        .bind(event.tenant_id)
-        .bind(event.actor_user_id)
-        .bind(event.actor_device_id)
-        .bind(&event.action)
-        .bind(&event.target_type)
-        .bind(&event.target_id)
-        .bind(details_val)
-        .bind(&event.predecessor_hash)
-        .bind("PENDING")
-        .bind(to_timestamptz(event.created_at))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_error)?;
-
-        let assigned_id: i64 = row.get("id");
-        event.id = assigned_id;
-        event.event_hash = compute_audit_hash(
-            event.id,
-            event.vault_id,
-            event.actor_user_id,
-            &event.action,
-            &event.target_type,
-            &event.target_id,
-            &event.predecessor_hash,
-            event.created_at,
-        );
-
-        sqlx::query("UPDATE audit_events SET event_hash = $1 WHERE id = $2")
-            .bind(&event.event_hash)
-            .bind(event.id)
-            .execute(&mut *tx)
+        sqlx::query("SELECT id FROM vaults WHERE id = $1 FOR UPDATE")
+            .bind(event.vault_id)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(map_db_error)?;
-
+            .map_err(map_db_error)?
+            .ok_or(DomainError::NotFound)?;
+        append_pg_audit_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_db_error)?;
         Ok(())
     }
@@ -1847,14 +2070,14 @@ impl SyncRepository for PgStore {
 
         // 1. Lock vault row for concurrency control
         let vault_row = sqlx::query(
-            "SELECT server_sequence, active_key_epoch, deleted_at FROM vaults WHERE id = $1 FOR UPDATE",
+            "SELECT server_sequence, active_key_epoch, deleted_at, stable_group_graph, vault_type FROM vaults WHERE id = $1 FOR UPDATE",
         )
         .bind(vault_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
-        let (base_sequence, active_key_epoch) = match vault_row {
+        let (base_sequence, active_key_epoch, fenced, is_team) = match vault_row {
             Some(r) => {
                 let deleted: Option<DateTime<Utc>> = r.get("deleted_at");
                 if deleted.is_some() {
@@ -1863,6 +2086,8 @@ impl SyncRepository for PgStore {
                 (
                     r.get::<i64, _>("server_sequence") as u64,
                     r.get::<i32, _>("active_key_epoch") as u32,
+                    r.get::<bool, _>("stable_group_graph"),
+                    r.get::<String, _>("vault_type") == "team",
                 )
             }
             None => return Err(DomainError::VaultNotFound(vault_id)),
@@ -1917,6 +2142,17 @@ impl SyncRepository for PgStore {
                 return Err(DomainError::IdempotencyConflict {
                     key: req.idempotency_key.clone(),
                 });
+            }
+        }
+
+        verify_fenced_base_cursor(fenced, req.base_cursor.as_deref(), base_sequence)?;
+        if fenced && is_team {
+            let initialized: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = $2 AND recipient_device_id = $3)",
+            ).bind(vault_id).bind(active_key_epoch as i32).bind(device_id)
+                .fetch_one(&mut *tx).await.map_err(map_db_error)?;
+            if !initialized {
+                return Err(DomainError::InitialVaultKeyRequired);
             }
         }
 
@@ -3089,6 +3325,28 @@ impl InviteRepository for AnyStore {
 
 #[async_trait]
 impl KeyEnvelopeRepository for AnyStore {
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        match self {
+            Self::Memory(s) => s.initialize_team_key(owner, envelope).await,
+            Self::Postgres(s) => s.initialize_team_key(owner, envelope).await,
+        }
+    }
+
+    async fn grant_member_device_key(
+        &self,
+        caller: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        match self {
+            Self::Memory(s) => s.grant_member_device_key(caller, envelope).await,
+            Self::Postgres(s) => s.grant_member_device_key(caller, envelope).await,
+        }
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         match self {
             Self::Memory(s) => s.save_envelopes(envelopes).await,

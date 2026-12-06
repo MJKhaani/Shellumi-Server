@@ -4,14 +4,15 @@
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use shellumi_server_domain::{
-    AuditEvent, DomainError, VaultInvite, VaultKeyEnvelope, VaultMember, VaultRole,
+    AuditEvent, DomainError, VaultInvite, VaultKeyEnvelope, VaultMember, VaultRole, VaultType,
 };
 use shellumi_server_protocol::{
     AcceptInviteRequest, AcceptInviteResponse, AddVaultMemberRequest, AuditEventResponse,
-    AuditLogResponse, CreateInviteRequest, InviteListResponse, InviteResponse,
-    KeyEnvelopeListResponse, KeyEnvelopeResponse, PublishKeyEnvelopesRequest,
-    RecipientDeviceResponse, RecipientDevicesResponse, RotateKeyEpochRequest,
-    RotateKeyEpochResponse, VaultMemberListResponse, VaultMemberResponse,
+    AuditLogResponse, CreateInviteRequest, GrantMemberDeviceKeyRequest,
+    InitializeTeamVaultKeyRequest, InviteListResponse, InviteResponse, KeyEnvelopeListResponse,
+    KeyEnvelopeResponse, PublishKeyEnvelopesRequest, RecipientDeviceResponse,
+    RecipientDevicesResponse, RotateKeyEpochRequest, RotateKeyEpochResponse,
+    VaultMemberListResponse, VaultMemberResponse,
 };
 use shellumi_server_store::Store;
 use uuid::Uuid;
@@ -511,7 +512,114 @@ impl<S: Store> SyncEngine<S> {
         })
     }
 
-    /// Publishes recipient-wrapped key envelopes for a given key epoch.
+    /// Initializes the first wrap; the store rechecks live authority and serializes against commits.
+    pub async fn initialize_team_key(
+        &self,
+        caller: Uuid,
+        device_id: Uuid,
+        vault_id: Uuid,
+        req: InitializeTeamVaultKeyRequest,
+    ) -> Result<bool, DomainError> {
+        let device = self
+            .store
+            .find_device_by_id(device_id)
+            .await?
+            .filter(|device| device.user_id == caller)
+            .ok_or(DomainError::DeviceNotFound)?;
+        if device.revoked_at.is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        if req.device_signature.len() != 88 {
+            return Err(DomainError::InvalidSignature(
+                "Invalid device signature length".into(),
+            ));
+        }
+        let preimage = shellumi_server_crypto::initial_team_vault_key_preimage(
+            vault_id,
+            device_id,
+            &req.wrapped_dek,
+            &req.ephemeral_public_key,
+        )
+        .map_err(|_| DomainError::InvalidEnvelope("Malformed initial team key wrap".into()))?;
+        shellumi_server_crypto::verify_device_signature(
+            &device.signing_public_key,
+            &preimage,
+            &req.device_signature,
+        )
+        .map_err(|_| DomainError::InvalidSignature("Invalid initial key signature".into()))?;
+        self.store
+            .initialize_team_key(
+                caller,
+                &VaultKeyEnvelope {
+                    vault_id,
+                    epoch: 1,
+                    recipient_device_id: device_id,
+                    sender_device_id: device_id,
+                    wrapped_dek: req.wrapped_dek,
+                    key_agreement_ephemeral_pk: Some(req.ephemeral_public_key),
+                    created_at: chrono::Utc::now().timestamp(),
+                },
+            )
+            .await
+    }
+
+    /// Grant the active epoch to an explicitly selected enrolled member device.
+    /// The repository repeats authorization under the vault transaction lock.
+    pub async fn grant_member_device_key(
+        &self,
+        caller: Uuid,
+        device_id: Uuid,
+        vault_id: Uuid,
+        req: GrantMemberDeviceKeyRequest,
+    ) -> Result<bool, DomainError> {
+        let device = self
+            .store
+            .find_device_by_id(device_id)
+            .await?
+            .filter(|device| device.user_id == caller)
+            .ok_or(DomainError::DeviceNotFound)?;
+        if device.revoked_at.is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        if req.device_signature.len() != 88 {
+            return Err(DomainError::InvalidSignature(
+                "Invalid device signature length".into(),
+            ));
+        }
+        let preimage = shellumi_server_crypto::member_device_key_preimage(
+            vault_id,
+            req.epoch,
+            device_id,
+            req.recipient_device_id,
+            &req.wrapped_dek,
+            &req.ephemeral_public_key,
+        )
+        .map_err(|_| {
+            DomainError::InvalidEnvelope("Malformed stable team member key wrap".into())
+        })?;
+        shellumi_server_crypto::verify_device_signature(
+            &device.signing_public_key,
+            &preimage,
+            &req.device_signature,
+        )
+        .map_err(|_| DomainError::InvalidSignature("Invalid member device key signature".into()))?;
+        self.store
+            .grant_member_device_key(
+                caller,
+                &VaultKeyEnvelope {
+                    vault_id,
+                    epoch: req.epoch,
+                    recipient_device_id: req.recipient_device_id,
+                    sender_device_id: device_id,
+                    wrapped_dek: req.wrapped_dek,
+                    key_agreement_ephemeral_pk: Some(req.ephemeral_public_key),
+                    created_at: chrono::Utc::now().timestamp(),
+                },
+            )
+            .await
+    }
+
+    /// Publishes recipient-wrapped key envelopes for a given legacy key epoch.
     pub async fn publish_key_envelopes(
         &self,
         caller_user_id: Uuid,
@@ -538,6 +646,10 @@ impl<S: Store> SyncEngine<S> {
             return Err(DomainError::PermissionDenied(
                 "Viewers cannot publish key envelopes".to_string(),
             ));
+        }
+
+        if vault.record_format.is_some() && vault.vault_type == VaultType::Team {
+            return Err(DomainError::StableTeamKeyWorkflowRequired);
         }
 
         let device = self
@@ -745,6 +857,10 @@ impl<S: Store> SyncEngine<S> {
             return Err(DomainError::PermissionDenied(
                 "Only Owners and Administrators can rotate key epochs".to_string(),
             ));
+        }
+
+        if vault.record_format.is_some() && vault.vault_type == VaultType::Team {
+            return Err(DomainError::StableTeamKeyWorkflowRequired);
         }
 
         let device = self
