@@ -60,3 +60,10 @@ OpenSSH authentication keys (e.g. `id_ed25519` or `id_rsa`) **MUST NEVER** be re
 5. Upon session termination, the key is wiped from client memory.
 
 PostgreSQL-backed startup without an operator-supplied signing key fails if the stored key cannot be loaded or is malformed; it does not intentionally fall back to an ephemeral key. The database key and its backups must be protected as authentication secrets. With an operator-supplied key, supply a stable server instance ID as well and distribute both consistently. Replacing the signing key invalidates access tokens; coordinated rotation, refresh continuity, and recovery have not yet been validated end-to-end.
+
+The stable-team bootstrap accepts only an owner-device-signed self-wrap while
+the first epoch and empty inventory are still current. It never resends the
+plaintext vault key. A client must preserve the pending wrap and verify its
+readback/unwrap before declaring success; generating a replacement on retry is
+not permitted. Do not use this first-device workflow to recover an existing
+team vault, rotate a key, or grant another member device access.
