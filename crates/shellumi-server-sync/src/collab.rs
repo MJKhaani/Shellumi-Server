@@ -961,6 +961,7 @@ mod tests {
                 CreateVaultRequest {
                     name: Some("Collab Vault".to_string()),
                     vault_type: "team".to_string(),
+                    record_format: None,
                     encrypted_name: None,
                 },
             )
@@ -1029,6 +1030,7 @@ mod tests {
                 CreateVaultRequest {
                     name: Some("Monotonic Vault".to_string()),
                     vault_type: "team".to_string(),
+                    record_format: None,
                     encrypted_name: None,
                 },
             )

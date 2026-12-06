@@ -242,6 +242,7 @@ async fn create_team_vault(app: &axum::Router, token: &str, name: &str) -> Uuid 
     let req_body = CreateVaultRequest {
         name: Some(name.to_string()),
         vault_type: "team".to_string(),
+        record_format: None,
         encrypted_name: Some(name.to_string()),
     };
 

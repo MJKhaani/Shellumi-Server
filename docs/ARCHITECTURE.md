@@ -92,3 +92,11 @@ Each running router has an ephemeral notification origin distinct from the persi
 The supported deployment is one server process per independent installation and database. Independent servers do not communicate or replicate. A client maintains a separate authenticated connection per server and may subscribe to multiple vaults on each connection. Shared-database multi-process fanout is experimental and is not a Phase 11 gate.
 
 PostgreSQL commit transactions lock the vault, device, and membership rows through authorization and mutation, including cached retries. Device revocation, role changes and key epoch changes therefore serialize with the affected commit; denied commits do not allocate a sequence.
+
+
+### Opt-in group record format
+
+The format is immutable at vault creation and persisted by PostgreSQL. For opted-in
+vaults the v1 data routes fence out clients that do not acknowledge the format; the
+server stores one opaque group per canonical object UUID. Hierarchy and identity
+dependency checks belong to the decrypting client. Legacy vaults and Drive are unchanged.

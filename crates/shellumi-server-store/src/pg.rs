@@ -7,7 +7,9 @@ use shellumi_server_domain::{
     DomainError, MutationIdempotency, OrgRole, Organization, Record, ServerSettings, Session, User,
     Vault, VaultInvite, VaultKeyEnvelope, VaultMember, VaultRole, VaultType,
 };
-use shellumi_server_protocol::{CollabFrame, CommitBatchRequest, CommitBatchResponse, MutationAck};
+use shellumi_server_protocol::{
+    CollabFrame, CommitBatchRequest, CommitBatchResponse, MutationAck, VaultRecordFormat,
+};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -1023,8 +1025,8 @@ impl VaultRepository for PgStore {
 
         sqlx::query(
             r#"
-            INSERT INTO vaults (id, tenant_id, owner_id, vault_type, encrypted_name, active_key_epoch, server_sequence, created_at, updated_at, deleted_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            INSERT INTO vaults (id, tenant_id, owner_id, vault_type, encrypted_name, active_key_epoch, server_sequence, created_at, updated_at, deleted_at, stable_group_graph)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             "#
         )
         .bind(vault.id)
@@ -1040,6 +1042,7 @@ impl VaultRepository for PgStore {
         .bind(to_timestamptz(vault.created_at))
         .bind(to_timestamptz(vault.updated_at))
         .bind(vault.deleted_at.map(to_timestamptz))
+        .bind(vault.record_format == Some(VaultRecordFormat::StableGroupGraphV1))
         .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
@@ -1062,7 +1065,7 @@ impl VaultRepository for PgStore {
     async fn find_vault_by_id(&self, vault_id: Uuid) -> Result<Option<Vault>, DomainError> {
         let row = sqlx::query(
             r#"
-            SELECT id, tenant_id, owner_id, vault_type, encrypted_name, active_key_epoch, server_sequence, created_at, updated_at, deleted_at
+            SELECT id, tenant_id, owner_id, vault_type, encrypted_name, active_key_epoch, server_sequence, created_at, updated_at, deleted_at, stable_group_graph
             FROM vaults WHERE id = $1
             "#
         )
@@ -1082,6 +1085,9 @@ impl VaultRepository for PgStore {
                 tenant_id: r.get("tenant_id"),
                 owner_id: r.get("owner_id"),
                 vault_type: vt,
+                record_format: r
+                    .get::<bool, _>("stable_group_graph")
+                    .then_some(VaultRecordFormat::StableGroupGraphV1),
                 encrypted_name: r.get("encrypted_name"),
                 active_key_epoch: r.get::<i32, _>("active_key_epoch") as u32,
                 server_sequence: r.get::<i64, _>("server_sequence") as u64,
@@ -1100,7 +1106,7 @@ impl VaultRepository for PgStore {
     ) -> Result<Vec<(Vault, VaultRole)>, DomainError> {
         let rows = sqlx::query(
             r#"
-            SELECT v.id, v.tenant_id, v.owner_id, v.vault_type, v.encrypted_name, v.active_key_epoch, v.server_sequence, v.created_at, v.updated_at, v.deleted_at, vm.role
+            SELECT v.id, v.tenant_id, v.owner_id, v.vault_type, v.encrypted_name, v.active_key_epoch, v.server_sequence, v.created_at, v.updated_at, v.deleted_at, v.stable_group_graph, vm.role
             FROM vaults v
             JOIN vault_members vm ON v.id = vm.vault_id
             WHERE vm.user_id = $1 AND v.deleted_at IS NULL
@@ -1132,6 +1138,9 @@ impl VaultRepository for PgStore {
                     tenant_id: r.get("tenant_id"),
                     owner_id: r.get("owner_id"),
                     vault_type: vt,
+                    record_format: r
+                        .get::<bool, _>("stable_group_graph")
+                        .then_some(VaultRecordFormat::StableGroupGraphV1),
                     encrypted_name: r.get("encrypted_name"),
                     active_key_epoch: r.get::<i32, _>("active_key_epoch") as u32,
                     server_sequence: r.get::<i64, _>("server_sequence") as u64,

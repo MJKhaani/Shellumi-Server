@@ -163,6 +163,7 @@ async fn test_vault_crud_lifecycle() {
         name: Some("Personal Vault".to_string()),
         encrypted_name: None,
         vault_type: "personal".to_string(),
+        record_format: None,
     };
     let req = Request::builder()
         .method("POST")
@@ -264,6 +265,7 @@ async fn test_two_clients_offline_convergence_without_conflict() {
         name: Some("Convergence Vault".to_string()),
         encrypted_name: None,
         vault_type: "personal".to_string(),
+        record_format: None,
     };
     let req = Request::builder()
         .method("POST")
@@ -384,6 +386,7 @@ async fn test_concurrent_same_object_cas_409_conflict() {
         name: Some("Conflict Vault".to_string()),
         encrypted_name: None,
         vault_type: "personal".to_string(),
+        record_format: None,
     };
     let req = Request::builder()
         .method("POST")
@@ -514,6 +517,7 @@ async fn test_idempotent_retries_and_payload_tamper_rejection() {
         name: Some("Idempotency Vault".to_string()),
         encrypted_name: None,
         vault_type: "personal".to_string(),
+        record_format: None,
     };
     let req = Request::builder()
         .method("POST")
@@ -647,6 +651,7 @@ async fn test_tombstone_propagation_and_tampered_signature() {
         name: Some("Tombstone Vault".to_string()),
         encrypted_name: None,
         vault_type: "personal".to_string(),
+        record_format: None,
     };
     let req = Request::builder()
         .method("POST")
@@ -802,6 +807,7 @@ async fn test_get_changes_rejects_malformed_cursors_with_400_invalid_cursor() {
     let vault_req = CreateVaultRequest {
         name: Some("Personal Cursors".to_string()),
         vault_type: "personal".to_string(),
+        record_format: None,
         encrypted_name: None,
     };
     let req = Request::builder()
@@ -872,6 +878,7 @@ async fn test_snapshot_bounded_revision_and_watermark() {
     let vault_req = CreateVaultRequest {
         name: Some("Snapshots Vault".to_string()),
         vault_type: "personal".to_string(),
+        record_format: None,
         encrypted_name: None,
     };
     let req = Request::builder()
@@ -972,6 +979,7 @@ async fn test_repeated_object_batch_uses_sequential_cas() {
     let create = CreateVaultRequest {
         name: Some("Batch vault".into()),
         vault_type: "personal".into(),
+        record_format: None,
         encrypted_name: None,
     };
     let request = Request::builder()
@@ -1116,4 +1124,299 @@ async fn test_repeated_object_batch_uses_sequential_cas() {
     )
     .unwrap();
     assert_eq!(value["commit_sequence"], 3);
+}
+
+#[tokio::test]
+async fn stable_group_records_require_explicit_format_on_every_data_route() {
+    use shellumi_server_protocol::{
+        VaultRecordFormat, GROUP_GRAPH_ENTITY_V1, RECORD_FORMAT_HEADER,
+    };
+    let (app, token, _) = setup_app_and_bootstrap().await;
+    let (device, keys, _) = register_test_device(&app, &token, "group-fixture").await;
+    let format = VaultRecordFormat::StableGroupGraphV1.as_str();
+
+    let send = |method: &str,
+                uri: &str,
+                capability: Option<&str>,
+                device: Option<Uuid>,
+                body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(capability) = capability {
+            req = req.header(RECORD_FORMAT_HEADER, capability);
+        }
+        if let Some(device) = device {
+            req = req.header("x-device-id", device.to_string());
+        }
+        app.clone().oneshot(
+            req.body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+                .unwrap(),
+        )
+    };
+    async fn body(response: axum::response::Response) -> Value {
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    let caps = body(
+        send("GET", "/api/v1/capabilities", None, None, None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(caps["supported_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| { feature == shellumi_server_protocol::VAULT_RECORD_FORMAT_FENCE_V1 }));
+    let new = send(
+        "POST",
+        "/api/v1/vaults",
+        None,
+        Some(device),
+        Some(serde_json::json!({"vault_type":"team","record_format":format})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(new.status(), StatusCode::CREATED);
+    let created = body(new).await;
+    assert_eq!(created["record_format"], format);
+    let vault = created["vault_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let base = format!("/api/v1/vaults/{vault}");
+    let details = send("GET", &base, None, None, None).await.unwrap();
+    assert_eq!(body(details).await["record_format"], format);
+
+    let legacy = send(
+        "POST",
+        "/api/v1/vaults",
+        None,
+        None,
+        Some(serde_json::json!({"name":"Legacy"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy.status(), StatusCode::CREATED);
+    let legacy = body(legacy).await;
+    assert!(legacy.get("record_format").is_none());
+    let legacy_vault = legacy["vault_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let legacy_commits = format!("/api/v1/vaults/{legacy_vault}/commits");
+    let list = body(
+        send("GET", "/api/v1/vaults", None, None, None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(list["vaults"].as_array().unwrap().iter().any(|entry| {
+        entry["vault_id"] == created["vault_id"] && entry["record_format"] == format
+    }));
+
+    let id = Uuid::new_v4().to_string();
+    let ciphertext = sample_envelope();
+    let batch = |vault, kind, id, revision, deleted, counter, key, env| {
+        serde_json::to_value(CommitBatchRequest {
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            vault_id: vault,
+            idempotency_key: key,
+            base_cursor: None,
+            mutations: vec![create_signed_mutation(
+                vault, id, kind, revision, deleted, 1, counter, env, &keys,
+            )],
+        })
+        .unwrap()
+    };
+    let commits = format!("{base}/commits");
+    let insert = batch(
+        vault,
+        GROUP_GRAPH_ENTITY_V1,
+        &id,
+        0,
+        false,
+        1,
+        "first".into(),
+        Some(&ciphertext),
+    );
+    let invalid = [
+        (None, insert.clone(), StatusCode::CONFLICT),
+        (Some("other"), insert.clone(), StatusCode::CONFLICT),
+        (
+            Some(format),
+            batch(
+                vault,
+                "group",
+                &id,
+                0,
+                false,
+                1,
+                "old-group".into(),
+                Some(&ciphertext),
+            ),
+            StatusCode::CONFLICT,
+        ),
+        (
+            Some(format),
+            batch(
+                vault,
+                GROUP_GRAPH_ENTITY_V1,
+                "name-not-id",
+                0,
+                false,
+                1,
+                "bad-id".into(),
+                Some(&ciphertext),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (header, body, expected) in invalid {
+        let denial = send("POST", &commits, header, Some(device), Some(body))
+            .await
+            .unwrap();
+        assert_eq!(denial.status(), expected);
+    }
+    let denial = send(
+        "POST",
+        &legacy_commits,
+        None,
+        Some(device),
+        Some(batch(
+            legacy_vault,
+            GROUP_GRAPH_ENTITY_V1,
+            &id,
+            0,
+            false,
+            1,
+            "legacy-deny".into(),
+            Some(&ciphertext),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denial.status(), StatusCode::CONFLICT);
+
+    let mut bad_envelope = ciphertext.clone();
+    bad_envelope.key_epoch = 2;
+    let denial = send(
+        "POST",
+        &commits,
+        Some(format),
+        Some(device),
+        Some(batch(
+            vault,
+            GROUP_GRAPH_ENTITY_V1,
+            &id,
+            0,
+            false,
+            1,
+            "wrong-epoch".into(),
+            Some(&bad_envelope),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denial.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let inserted = send(
+        "POST",
+        &commits,
+        Some(format),
+        Some(device),
+        Some(insert.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted.status(), StatusCode::OK);
+    let replay = send("POST", &commits, None, Some(device), Some(insert))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.status(),
+        StatusCode::CONFLICT,
+        "old idempotent retries also fail closed"
+    );
+
+    for route in ["changes", "snapshots", "snapshots/latest", "snapshots/1"] {
+        let url = format!("{base}/{route}");
+        let denial = send("GET", &url, None, Some(device), None).await.unwrap();
+        assert_eq!(denial.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body(denial).await["error_code"],
+            "VAULT_RECORD_FORMAT_MISMATCH"
+        );
+        let no_device = send("GET", &url, Some(format), None, None).await.unwrap();
+        assert_eq!(no_device.status(), StatusCode::UNAUTHORIZED);
+        let accepted = send("GET", &url, Some(format), Some(device), None)
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let data = body(accepted).await;
+        assert_eq!(data["records"][0]["object_id"], id);
+        assert_eq!(
+            data["records"][0]["encrypted_envelope"]["ciphertext"],
+            ciphertext.ciphertext
+        );
+    }
+
+    let deletion = batch(
+        vault,
+        GROUP_GRAPH_ENTITY_V1,
+        &id,
+        1,
+        true,
+        2,
+        "delete".into(),
+        None,
+    );
+    let deleted = send("POST", &commits, Some(format), Some(device), Some(deletion))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let delta = body(
+        send(
+            "GET",
+            &format!("{base}/changes?since=1"),
+            Some(format),
+            Some(device),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(delta["records"][0]["deleted"], true);
+    assert!(delta["records"][0].get("encrypted_envelope").is_none());
+    let revoked = send(
+        "DELETE",
+        &format!("/api/v1/devices/{device}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    let denied = send(
+        "GET",
+        &format!("{base}/changes"),
+        Some(format),
+        Some(device),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(denied).await["error_code"], "DEVICE_REVOKED");
 }
