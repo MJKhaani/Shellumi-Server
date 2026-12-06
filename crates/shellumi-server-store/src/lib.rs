@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use shellumi_server_domain::{
     AuditEvent, ChangeLogEntry, CollabParticipant, CollabSession, Device, DomainError,
     MutationIdempotency, OrgMembership, OrgRole, Organization, Record, ServerSettings, Session,
-    User, Vault, VaultInvite, VaultKeyEnvelope, VaultMember, VaultRole,
+    User, Vault, VaultInvite, VaultKeyEnvelope, VaultMember, VaultRole, VaultType,
 };
 use shellumi_server_protocol::{CollabFrame, CommitBatchRequest, CommitBatchResponse, MutationAck};
 use std::collections::HashMap;
@@ -38,6 +38,19 @@ fn verify_fenced_base_cursor(
         })?;
     if expected != actual {
         return Err(DomainError::StaleVaultHead { expected, actual });
+    }
+    Ok(())
+}
+
+fn verify_initial_team_key(envelope: &VaultKeyEnvelope) -> Result<(), DomainError> {
+    if envelope.vault_id.is_nil()
+        || envelope.sender_device_id.is_nil()
+        || envelope.sender_device_id != envelope.recipient_device_id
+        || envelope.epoch != 1
+    {
+        return Err(DomainError::InvalidInput(
+            "Initial wrap must target the calling device at epoch one".into(),
+        ));
     }
     Ok(())
 }
@@ -176,6 +189,13 @@ pub trait InviteRepository: Send + Sync {
 
 #[async_trait]
 pub trait KeyEnvelopeRepository: Send + Sync {
+    /// Insert the first wrap after serialized ownership/emptiness checks.
+    /// Returns false for an authorized byte-identical retry.
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError>;
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError>;
     async fn get_envelopes_for_device(
         &self,
@@ -1148,8 +1168,79 @@ impl InviteRepository for InMemoryStore {
 
 #[async_trait]
 impl KeyEnvelopeRepository for InMemoryStore {
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        verify_initial_team_key(envelope)?;
+        let mut state = self.state.write().await;
+        let vault = state
+            .vaults
+            .get(&envelope.vault_id)
+            .filter(|vault| vault.deleted_at.is_none())
+            .ok_or(DomainError::NotFound)?;
+        let device = state
+            .devices
+            .get(&envelope.sender_device_id)
+            .ok_or(DomainError::DeviceNotFound)?;
+        if device.user_id != owner {
+            return Err(DomainError::PermissionDenied(
+                "Device does not belong to the caller".into(),
+            ));
+        }
+        if device.revoked_at.is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        let role = state
+            .vault_members
+            .iter()
+            .find(|member| member.vault_id == envelope.vault_id && member.user_id == owner)
+            .ok_or(DomainError::NotFound)?;
+        if role.role != VaultRole::Owner {
+            return Err(DomainError::PermissionDenied(
+                "Only a vault owner can initialize its key".into(),
+            ));
+        }
+        if vault.record_format.is_none() || vault.vault_type != VaultType::Team {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        if vault.active_key_epoch != 1 {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        let existing = state.key_envelopes.iter().find(|row| {
+            row.vault_id == envelope.vault_id
+                && row.epoch == envelope.epoch
+                && row.recipient_device_id == envelope.recipient_device_id
+        });
+        if existing.is_some_and(|row| {
+            row.sender_device_id == envelope.sender_device_id
+                && row.wrapped_dek == envelope.wrapped_dek
+                && row.key_agreement_ephemeral_pk == envelope.key_agreement_ephemeral_pk
+        }) {
+            return Ok(false);
+        }
+        if vault.server_sequence != 0
+            || state
+                .key_envelopes
+                .iter()
+                .any(|row| row.vault_id == envelope.vault_id)
+        {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        state.key_envelopes.push(envelope.clone());
+        Ok(true)
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         let mut lock = self.state.write().await;
+        if envelopes.iter().any(|env| {
+            lock.vaults.get(&env.vault_id).is_some_and(|vault| {
+                vault.record_format.is_some() && vault.vault_type == VaultType::Team
+            })
+        }) {
+            return Err(DomainError::StableTeamKeyWorkflowRequired);
+        }
         for env in envelopes {
             if let Some(existing) = lock.key_envelopes.iter_mut().find(|e| {
                 e.vault_id == env.vault_id
@@ -1297,7 +1388,7 @@ impl SyncRepository for InMemoryStore {
         let mut lock = self.state.write().await;
         let now = chrono::Utc::now().timestamp();
 
-        let (base_sequence, active_key_epoch, fenced) = {
+        let (base_sequence, active_key_epoch, fenced, is_team) = {
             let vault = lock
                 .vaults
                 .get(&vault_id)
@@ -1309,6 +1400,7 @@ impl SyncRepository for InMemoryStore {
                 vault.server_sequence,
                 vault.active_key_epoch,
                 vault.record_format.is_some(),
+                vault.vault_type == VaultType::Team,
             )
         };
 
@@ -1347,6 +1439,16 @@ impl SyncRepository for InMemoryStore {
         }
 
         verify_fenced_base_cursor(fenced, req.base_cursor.as_deref(), base_sequence)?;
+        if fenced
+            && is_team
+            && !lock.key_envelopes.iter().any(|row| {
+                row.vault_id == vault_id
+                    && row.epoch == active_key_epoch
+                    && row.recipient_device_id == device_id
+            })
+        {
+            return Err(DomainError::InitialVaultKeyRequired);
+        }
 
         // Validate key epoch for a new mutation.
         for m in &req.mutations {

@@ -18,10 +18,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
-    compute_audit_hash, verify_fenced_base_cursor, AuditRepository, CollabRepository,
-    DeviceRepository, InMemoryStore, InviteRepository, KeyEnvelopeRepository, OrgRepository,
-    SessionRepository, SettingsRepository, Store, SyncRepository, UserRepository, VaultRepository,
-    GENESIS_AUDIT_HASH, SERVER_SETTINGS_SINGLETON_ID,
+    compute_audit_hash, verify_fenced_base_cursor, verify_initial_team_key, AuditRepository,
+    CollabRepository, DeviceRepository, InMemoryStore, InviteRepository, KeyEnvelopeRepository,
+    OrgRepository, SessionRepository, SettingsRepository, Store, SyncRepository, UserRepository,
+    VaultRepository, GENESIS_AUDIT_HASH, SERVER_SETTINGS_SINGLETON_ID,
 };
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -1525,9 +1525,110 @@ impl InviteRepository for PgStore {
 
 #[async_trait]
 impl KeyEnvelopeRepository for PgStore {
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        verify_initial_team_key(envelope)?;
+        let mut tx = self.pool.begin().await.map_err(map_db_error)?;
+        let vault = sqlx::query(
+            "SELECT vault_type, stable_group_graph, active_key_epoch, server_sequence FROM vaults
+             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(envelope.vault_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        let device = sqlx::query("SELECT user_id, revoked_at FROM devices WHERE id = $1 FOR SHARE")
+            .bind(envelope.sender_device_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_db_error)?
+            .ok_or(DomainError::DeviceNotFound)?;
+        if device.get::<Uuid, _>("user_id") != owner {
+            return Err(DomainError::PermissionDenied(
+                "Device does not belong to the caller".into(),
+            ));
+        }
+        if device.get::<Option<i64>, _>("revoked_at").is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        let role: String = sqlx::query_scalar(
+            "SELECT role FROM vault_members WHERE vault_id = $1 AND user_id = $2 FOR SHARE",
+        )
+        .bind(envelope.vault_id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(DomainError::NotFound)?;
+        if role != "owner" {
+            return Err(DomainError::PermissionDenied(
+                "Only a vault owner can initialize its key".into(),
+            ));
+        }
+        if !vault.get::<bool, _>("stable_group_graph")
+            || vault.get::<String, _>("vault_type") != "team"
+        {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        if vault.get::<i32, _>("active_key_epoch") != 1 {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        let exact: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = 1
+             AND recipient_device_id = $2 AND sender_device_id = $2 AND wrapped_dek = $3
+             AND key_agreement_ephemeral_pk IS NOT DISTINCT FROM $4)",
+        )
+        .bind(envelope.vault_id)
+        .bind(envelope.sender_device_id)
+        .bind(&envelope.wrapped_dek)
+        .bind(&envelope.key_agreement_ephemeral_pk)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        if exact {
+            return Ok(false);
+        }
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1)",
+        )
+        .bind(envelope.vault_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        if occupied || vault.get::<i64, _>("server_sequence") != 0 {
+            return Err(DomainError::InitialVaultKeyUnavailable);
+        }
+        sqlx::query(
+            "INSERT INTO vault_key_envelopes
+             (vault_id, epoch, recipient_device_id, sender_device_id, wrapped_dek, key_agreement_ephemeral_pk, created_at)
+             VALUES ($1, 1, $2, $2, $3, $4, $5)",
+        )
+        .bind(envelope.vault_id).bind(envelope.sender_device_id)
+        .bind(&envelope.wrapped_dek).bind(&envelope.key_agreement_ephemeral_pk)
+        .bind(to_timestamptz(envelope.created_at))
+        .execute(&mut *tx).await.map_err(map_db_error)?;
+        tx.commit().await.map_err(map_db_error)?;
+        Ok(true)
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
 
+        let mut vault_ids: Vec<_> = envelopes.iter().map(|env| env.vault_id).collect();
+        vault_ids.sort_unstable();
+        vault_ids.dedup();
+        for vault_id in vault_ids {
+            let restricted: Option<bool> = sqlx::query_scalar(
+                "SELECT stable_group_graph AND vault_type = 'team' FROM vaults WHERE id = $1 FOR SHARE"
+            ).bind(vault_id).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+            if restricted == Some(true) {
+                return Err(DomainError::StableTeamKeyWorkflowRequired);
+            }
+        }
         for env in envelopes {
             sqlx::query(
                 r#"
@@ -1847,14 +1948,14 @@ impl SyncRepository for PgStore {
 
         // 1. Lock vault row for concurrency control
         let vault_row = sqlx::query(
-            "SELECT server_sequence, active_key_epoch, deleted_at, stable_group_graph FROM vaults WHERE id = $1 FOR UPDATE",
+            "SELECT server_sequence, active_key_epoch, deleted_at, stable_group_graph, vault_type FROM vaults WHERE id = $1 FOR UPDATE",
         )
         .bind(vault_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
-        let (base_sequence, active_key_epoch, fenced) = match vault_row {
+        let (base_sequence, active_key_epoch, fenced, is_team) = match vault_row {
             Some(r) => {
                 let deleted: Option<DateTime<Utc>> = r.get("deleted_at");
                 if deleted.is_some() {
@@ -1864,6 +1965,7 @@ impl SyncRepository for PgStore {
                     r.get::<i64, _>("server_sequence") as u64,
                     r.get::<i32, _>("active_key_epoch") as u32,
                     r.get::<bool, _>("stable_group_graph"),
+                    r.get::<String, _>("vault_type") == "team",
                 )
             }
             None => return Err(DomainError::VaultNotFound(vault_id)),
@@ -1922,6 +2024,15 @@ impl SyncRepository for PgStore {
         }
 
         verify_fenced_base_cursor(fenced, req.base_cursor.as_deref(), base_sequence)?;
+        if fenced && is_team {
+            let initialized: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM vault_key_envelopes WHERE vault_id = $1 AND epoch = $2 AND recipient_device_id = $3)",
+            ).bind(vault_id).bind(active_key_epoch as i32).bind(device_id)
+                .fetch_one(&mut *tx).await.map_err(map_db_error)?;
+            if !initialized {
+                return Err(DomainError::InitialVaultKeyRequired);
+            }
+        }
 
         // Validate key epoch for a new mutation.
         for m in &req.mutations {
@@ -3092,6 +3203,17 @@ impl InviteRepository for AnyStore {
 
 #[async_trait]
 impl KeyEnvelopeRepository for AnyStore {
+    async fn initialize_team_key(
+        &self,
+        owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        match self {
+            Self::Memory(s) => s.initialize_team_key(owner, envelope).await,
+            Self::Postgres(s) => s.initialize_team_key(owner, envelope).await,
+        }
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         match self {
             Self::Memory(s) => s.save_envelopes(envelopes).await,

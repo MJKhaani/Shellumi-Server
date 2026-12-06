@@ -1133,6 +1133,8 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
     };
     let (app, token, _) = setup_app_and_bootstrap().await;
     let (device, keys, _) = register_test_device(&app, &token, "group-fixture").await;
+    let (second_device, second_keys, _) =
+        register_test_device(&app, &token, "second-fixture").await;
     let format = VaultRecordFormat::StableGroupGraphV1.as_str();
 
     let send = |method: &str,
@@ -1180,6 +1182,11 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
         .unwrap()
         .iter()
         .any(|feature| { feature == shellumi_server_protocol::VAULT_HEAD_CAS_V1 }));
+    assert!(caps["supported_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| { feature == shellumi_server_protocol::STABLE_TEAM_KEY_BOOTSTRAP_V1 }));
     let new = send(
         "POST",
         "/api/v1/vaults",
@@ -1350,6 +1357,124 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
         assert_eq!(body(denied).await["error_code"], "INVALID_CURSOR");
     }
 
+    let missing_key = send(
+        "POST",
+        &commits,
+        Some(format),
+        Some(device),
+        Some(insert.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_key.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body(missing_key).await["error_code"],
+        "INITIAL_VAULT_KEY_REQUIRED"
+    );
+    let initialize = format!("{base}/keys/initialize");
+    let envelopes = format!("{base}/keys/envelopes");
+    let wrap = |vault, device, keys: &Ed25519KeyPair, fill| {
+        let wrapped = BASE64_STANDARD.encode([fill; 60]);
+        let ephemeral = BASE64_STANDARD.encode([5u8; 32]);
+        let proof = shellumi_server_crypto::initial_team_vault_key_preimage(
+            vault, device, &wrapped, &ephemeral,
+        )
+        .unwrap();
+        serde_json::json!({
+            "wrapped_dek": wrapped, "ephemeral_public_key": ephemeral,
+            "device_signature": sign_message(keys, &proof),
+        })
+    };
+    let first_wrap = wrap(vault, device, &keys, 1);
+    let wrong_vault = wrap(legacy_vault, device, &keys, 1);
+    let rejected = send(
+        "POST",
+        &initialize,
+        Some(format),
+        Some(device),
+        Some(wrong_vault),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(rejected).await["error_code"], "INVALID_SIGNATURE");
+    let rejected = send(
+        "POST",
+        &initialize,
+        Some(format),
+        Some(second_device),
+        Some(first_wrap.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    let rejected = send(
+        "POST",
+        &initialize,
+        None,
+        Some(device),
+        Some(first_wrap.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    for (route, json) in [
+        (
+            envelopes.clone(),
+            serde_json::json!({"epoch":1,"envelopes":[]}),
+        ),
+        (
+            format!("{base}/keys/epochs"),
+            serde_json::json!({"new_epoch":2,"envelopes":[]}),
+        ),
+    ] {
+        let rejected = send("POST", &route, Some(format), Some(device), Some(json))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body(rejected).await["error_code"],
+            "STABLE_TEAM_KEY_WORKFLOW_REQUIRED"
+        );
+    }
+    let done = send(
+        "POST",
+        &initialize,
+        Some(format),
+        Some(device),
+        Some(first_wrap.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.status(), StatusCode::CREATED);
+    assert_eq!(body(done).await["epoch"], 1);
+    let second = wrap(vault, second_device, &second_keys, 2);
+    let rejected = send(
+        "POST",
+        &initialize,
+        Some(format),
+        Some(second_device),
+        Some(second),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body(rejected).await["error_code"],
+        "INITIAL_VAULT_KEY_UNAVAILABLE"
+    );
+    let second_read = send("GET", &envelopes, Some(format), Some(second_device), None)
+        .await
+        .unwrap();
+    assert_eq!(body(second_read).await["envelopes"], serde_json::json!([]));
+    let read = send("GET", &envelopes, Some(format), Some(device), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        body(read).await["envelopes"][0]["wrapped_dek"],
+        first_wrap["wrapped_dek"]
+    );
+
     let inserted = send(
         "POST",
         &commits,
@@ -1361,6 +1486,20 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
     .unwrap();
     assert_eq!(inserted.status(), StatusCode::OK);
     let unrelated_id = Uuid::new_v4().to_string();
+    let retry = send(
+        "POST",
+        &initialize,
+        Some(format),
+        Some(device),
+        Some(first_wrap),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry.status(),
+        StatusCode::OK,
+        "an exact authorized retry after writes is safe"
+    );
     let stale_edit = batch(
         vault,
         GROUP_GRAPH_ENTITY_V1,

@@ -104,3 +104,9 @@ dependency checks belong to the decrypting client. Legacy vaults and Drive are u
 Stable-group writes compare the supplied vault head under the commit lock, after
 authorized idempotent replay lookup. This protects a client-validated graph from
 concurrent writes to other objects without inspecting links on the server.
+
+Stable team vault initialization serializes with commits at the vault lock and
+checks device ownership and current owner membership under that lock. The first
+wrap is immutable through the legacy key routes. A writing device must have a
+wrap for the active epoch. The server verifies signature and structure, not
+whether an owner constructed a decryptable wrap; the client checks unwrap.

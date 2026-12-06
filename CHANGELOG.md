@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL acceptance coverage now includes bootstrap, migration, server restart, signed sync and WebSocket scenarios; the full single-server authorization and recovery matrix remains unfinished.
 
 ### Added
+- Stable-format team vaults can initialize one device-signed owner key envelope before writing. Legacy publication and rotation cannot replace it.
 - Opt-in immutable stable-group record format on newly created vaults, with server-enforced old-reader/writer fencing and opaque UUID-keyed group records. Existing vaults remain unchanged; Desktop integration and existing-vault import are separate.
 - **Milestone M0: Repository foundations and project hygiene**
   - Modular Rust workspace layout (`shellumi-server`, `shellumi-server-protocol`, `shellumi-server-domain`).

@@ -1704,3 +1704,29 @@ This journal records every increment, decision, test execution, and verification
 - Known limitations / failed attempts: Fixed a fixture borrow reported by the initial Clippy run. This change is not end-to-end Desktop authoring.
 - Next precise step: Run hosted CI including actual PostgreSQL contention, then implement safe key bootstrap and client writer.
 - Issue / PR / CI evidence: Pending draft review.
+
+## 2026-12-06T14:57:00Z — TASK-114 — Bootstrap a fresh shared vault key
+- Status: planned
+- Baseline / commit: 8111fe21025ce6628354019ff0fbcc018e19d844
+- Objective and acceptance criteria: Device-signed initial wrap for the active owner of an empty stable-group team vault; atomic first-write wins, identical retry succeeds, all replacement attempts fail.
+- Implementation / files changed: Plan capability, signed first-key API, locked storage operation, and deny legacy overwrite/rotation routes for this format.
+- Data migration or API compatibility: No schema migration; legacy record formats unchanged.
+- Security / privacy review: No DEK or wrapping private key transits Server. Check active membership/device inside the write lock.
+- Tests added: Planned signed HTTP authorization and content binding, and concurrent PostgreSQL first-write test.
+- Verification executed: Pending.
+- Known limitations / failed attempts: This does not implement invitation key distribution, safe rotation, or a device-side editor.
+- Next precise step: Implement bounded signed request and atomic store.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T15:02:00Z — TASK-114 — Implemented and exercised first-device bootstrap
+- Status: partial
+- Baseline / commit: 8111fe21025ce6628354019ff0fbcc018e19d844
+- Objective and acceptance criteria: An authorized active owner device prepares the only initial epoch-one key wrap, can retry it without replacement, and needs its current wrap to commit.
+- Implementation / files changed: New typed endpoint, wire capability, signature verifier, memory and PostgreSQL implementations, legacy route fences, OpenAPI and supporting docs.
+- Data migration or API compatibility: No schema migration. New guarded behavior applies only to stable-format team vaults; legacy and stable-format personal key APIs are unchanged.
+- Security / privacy review: Encrypted key bytes are bounded and verified against an Ed25519 device signature; only the same calling recipient can retry. The database serializes bootstrap versus commits. No plaintext DEKs or production credentials are used.
+- Tests added: stable_group_records_require_explicit_format_on_every_data_route tests exact replay, wrong signature/vault/device, current-wrap requirement, and disabled legacy writes. PostgreSQL test fresh_database_bootstrap_is_atomic_and_single_use exercises two enrolled fixture devices racing, denied overwrite/nonholder commit/revoked retry.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings; cargo test --offline --locked -p shellumi-server --test sync_and_vaults (9 passed). Actual hosted PostgreSQL and full CI pending.
+- Known limitations / failed attempts: Secure invitation wrapping for other devices, rotation and Desktop wiring are not implemented here.
+- Next precise step: Verify the hosted PostgreSQL race, then add client and member key support.
+- Issue / PR / CI evidence: Pending draft.

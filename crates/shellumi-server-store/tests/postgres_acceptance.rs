@@ -1,11 +1,13 @@
 use shellumi_server_domain::{
-    Device, DomainError, Organization, Session, User, Vault, VaultMember, VaultRole, VaultType,
+    Device, DomainError, Organization, Session, User, Vault, VaultKeyEnvelope, VaultMember,
+    VaultRole, VaultType,
 };
 use shellumi_server_protocol::{
     CommitBatchRequest, EncryptedEnvelope, MutationItem, VaultRecordFormat, GROUP_GRAPH_ENTITY_V1,
 };
 use shellumi_server_store::{
-    DeviceRepository, PgStore, SettingsRepository, SyncRepository, UserRepository, VaultRepository,
+    DeviceRepository, KeyEnvelopeRepository, PgStore, SettingsRepository, SyncRepository,
+    UserRepository, VaultRepository,
 };
 use uuid::Uuid;
 
@@ -78,13 +80,20 @@ async fn fresh_database_bootstrap_is_atomic_and_single_use() {
     } else {
         (b.id, ob.id)
     };
-    for record_format in [None, Some(VaultRecordFormat::StableGroupGraphV1)] {
+    for (record_format, vault_type) in [
+        (None, VaultType::Personal),
+        (
+            Some(VaultRecordFormat::StableGroupGraphV1),
+            VaultType::Personal,
+        ),
+        (Some(VaultRecordFormat::StableGroupGraphV1), VaultType::Team),
+    ] {
         let id = Uuid::new_v4();
         let row = Vault {
             id,
             tenant_id: tenant,
             owner_id: owner,
-            vault_type: VaultType::Personal,
+            vault_type,
             record_format,
             encrypted_name: None,
             active_key_epoch: 1,
@@ -118,7 +127,14 @@ async fn fresh_database_bootstrap_is_atomic_and_single_use() {
         let listed = list.iter().find(|(vault, _)| vault.id == id).unwrap();
         assert_eq!(listed.0.record_format, record_format);
         if record_format.is_some() {
-            assert_fenced_postgres_head_is_atomic(&store, &reopened, id, owner).await;
+            assert_fenced_postgres_head_is_atomic(
+                &store,
+                &reopened,
+                id,
+                owner,
+                vault_type == VaultType::Team,
+            )
+            .await;
         }
     }
 
@@ -145,6 +161,7 @@ async fn assert_fenced_postgres_head_is_atomic(
     b: &PgStore,
     vault_id: Uuid,
     owner: Uuid,
+    is_team: bool,
 ) {
     let [left_device, right_device] = [Uuid::new_v4(), Uuid::new_v4()];
     for device in [left_device, right_device] {
@@ -188,6 +205,74 @@ async fn assert_fenced_postgres_head_is_atomic(
     };
     let left = mutation("left");
     let right = mutation("right");
+    if is_team {
+        assert!(matches!(
+            a.apply_commit_batch(vault_id, left_device, &left, "left-hash")
+                .await,
+            Err(DomainError::InitialVaultKeyRequired),
+        ));
+        let wrap = |id| VaultKeyEnvelope {
+            vault_id,
+            epoch: 1,
+            recipient_device_id: id,
+            sender_device_id: id,
+            wrapped_dek: format!("fixture-wrap-for-{id}"),
+            key_agreement_ephemeral_pk: Some("fixture-ephemeral".into()),
+            created_at: 1,
+        };
+        let left_key = wrap(left_device);
+        let right_key = wrap(right_device);
+        let (first, second) = tokio::join!(
+            a.initialize_team_key(owner, &left_key),
+            b.initialize_team_key(owner, &right_key),
+        );
+        let stored = match (first, second) {
+            (Ok(true), Err(DomainError::InitialVaultKeyUnavailable)) => left_key,
+            (Err(DomainError::InitialVaultKeyUnavailable), Ok(true)) => right_key,
+            pair => panic!("expected exactly one first wrap: {pair:?}"),
+        };
+        assert!(!b.initialize_team_key(owner, &stored).await.unwrap());
+        let mut changed = stored.clone();
+        changed.wrapped_dek = "replacement".into();
+        assert!(matches!(
+            a.initialize_team_key(owner, &changed).await,
+            Err(DomainError::InitialVaultKeyUnavailable)
+        ));
+        assert!(matches!(
+            b.save_envelopes(&[changed]).await,
+            Err(DomainError::StableTeamKeyWorkflowRequired)
+        ));
+        assert_eq!(
+            b.list_all_envelopes_for_vault(vault_id, Some(1))
+                .await
+                .unwrap(),
+            vec![stored.clone()]
+        );
+        let holder = stored.recipient_device_id;
+        let other = if holder == left_device {
+            right_device
+        } else {
+            left_device
+        };
+        assert!(matches!(
+            a.apply_commit_batch(vault_id, other, &left, "left-hash")
+                .await,
+            Err(DomainError::InitialVaultKeyRequired),
+        ));
+        assert_eq!(
+            a.apply_commit_batch(vault_id, holder, &left, "left-hash")
+                .await
+                .unwrap()
+                .commit_sequence,
+            1
+        );
+        a.revoke_device(holder, owner).await.unwrap();
+        assert!(matches!(
+            b.initialize_team_key(owner, &stored).await,
+            Err(DomainError::DeviceRevoked)
+        ));
+        return;
+    }
     let (first, second) = tokio::join!(
         a.apply_commit_batch(vault_id, left_device, &left, "left-hash"),
         b.apply_commit_batch(vault_id, right_device, &right, "right-hash"),

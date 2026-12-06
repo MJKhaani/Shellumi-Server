@@ -49,6 +49,15 @@ pub enum DomainError {
     #[error("Client record format does not match this vault")]
     VaultRecordFormatMismatch,
 
+    #[error("The writing device needs a current stable team vault key envelope")]
+    InitialVaultKeyRequired,
+
+    #[error("This vault already has a key or encrypted records")]
+    InitialVaultKeyUnavailable,
+
+    #[error("This vault requires the stable team key workflow")]
+    StableTeamKeyWorkflowRequired,
+
     #[error("Conflict: {0}")]
     Conflict(String),
 

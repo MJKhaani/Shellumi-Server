@@ -467,6 +467,45 @@ paths:
         '409':
           description: STALE_VAULT_HEAD, object CAS/idempotency conflict, or VAULT_RECORD_FORMAT_MISMATCH
 
+  /api/v1/vaults/{id}/keys/initialize:
+    post:
+      summary: Initialize the first device-wrapped key of a stable team vault
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
+        - name: X-Device-Id
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [wrapped_dek, ephemeral_public_key, device_signature]
+              properties:
+                wrapped_dek: { type: string, format: byte }
+                ephemeral_public_key: { type: string, format: byte }
+                device_signature: { type: string, format: byte }
+      responses:
+        '200':
+          description: Identical authorized retry at the initial epoch
+        '201':
+          description: Initial wrap stored; returns vault_id and epoch
+        '403':
+          description: Invalid signature, inactive device, or caller is not a vault owner
+        '409':
+          description: Vault format does not match or the initial key is unavailable
+        '422':
+          description: Malformed key envelope
+
   /api/v1/vaults/{id}/changes:
     get:
       summary: Get delta changes feed

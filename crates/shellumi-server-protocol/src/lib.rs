@@ -232,6 +232,8 @@ fn default_vault_type() -> String {
 pub const VAULT_RECORD_FORMAT_FENCE_V1: &str = "vault_record_format_fence_v1";
 /// Fenced commits require an exact optimistic precondition on the vault head.
 pub const VAULT_HEAD_CAS_V1: &str = "vault_head_cas_v1";
+/// A fresh stable-team vault can register one device-signed epoch-one wrap.
+pub const STABLE_TEAM_KEY_BOOTSTRAP_V1: &str = "stable_team_key_bootstrap_v1";
 /// Request header that acknowledges the vault's opt-in record format.
 pub const RECORD_FORMAT_HEADER: &str = "x-shellumi-record-format";
 pub const GROUP_GRAPH_ENTITY_V1: &str = "group_graph_v1";
@@ -446,6 +448,15 @@ pub struct KeyEnvelopeItem {
     pub wrapped_dek: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_agreement_ephemeral_pk: Option<String>,
+}
+
+/// The calling device is the sender and recipient; epoch is fixed to one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitializeTeamVaultKeyRequest {
+    pub wrapped_dek: String,
+    pub ephemeral_public_key: String,
+    pub device_signature: String,
 }
 
 /// Request to publish wrapped key envelopes (`POST /api/v1/vaults/{id}/keys/envelopes`).
