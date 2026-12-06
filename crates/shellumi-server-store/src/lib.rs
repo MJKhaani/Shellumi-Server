@@ -13,6 +13,35 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+// Check inside the same lock or transaction used to append changes, after exact retry lookup.
+fn verify_fenced_base_cursor(
+    fenced: bool,
+    cursor: Option<&str>,
+    actual: u64,
+) -> Result<(), DomainError> {
+    if !fenced {
+        return Ok(());
+    }
+    let expected = cursor
+        .and_then(|value| value.strip_prefix("seq:"))
+        .filter(|number| {
+            !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && (number.len() == 1 || !number.starts_with('0'))
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+        .filter(|sequence| *sequence <= i64::MAX as u64)
+        .ok_or_else(|| {
+            DomainError::InvalidCursor(
+                "Fenced writes require a canonical seq:<number> base_cursor".into(),
+            )
+        })?;
+    if expected != actual {
+        return Err(DomainError::StaleVaultHead { expected, actual });
+    }
+    Ok(())
+}
+
 pub mod pg;
 pub use pg::{run_migrations, AnyStore, PgStore, MIGRATOR};
 
@@ -1268,7 +1297,7 @@ impl SyncRepository for InMemoryStore {
         let mut lock = self.state.write().await;
         let now = chrono::Utc::now().timestamp();
 
-        let (base_sequence, active_key_epoch) = {
+        let (base_sequence, active_key_epoch, fenced) = {
             let vault = lock
                 .vaults
                 .get(&vault_id)
@@ -1276,7 +1305,11 @@ impl SyncRepository for InMemoryStore {
             if vault.deleted_at.is_some() {
                 return Err(DomainError::VaultNotFound(vault_id));
             }
-            (vault.server_sequence, vault.active_key_epoch)
+            (
+                vault.server_sequence,
+                vault.active_key_epoch,
+                vault.record_format.is_some(),
+            )
         };
 
         let device = lock
@@ -1312,6 +1345,8 @@ impl SyncRepository for InMemoryStore {
                 });
             }
         }
+
+        verify_fenced_base_cursor(fenced, req.base_cursor.as_deref(), base_sequence)?;
 
         // Validate key epoch for a new mutation.
         for m in &req.mutations {

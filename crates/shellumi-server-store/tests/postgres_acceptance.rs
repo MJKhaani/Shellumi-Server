@@ -1,8 +1,12 @@
 use shellumi_server_domain::{
-    Organization, Session, User, Vault, VaultMember, VaultRole, VaultType,
+    Device, DomainError, Organization, Session, User, Vault, VaultMember, VaultRole, VaultType,
 };
-use shellumi_server_protocol::VaultRecordFormat;
-use shellumi_server_store::{PgStore, SettingsRepository, UserRepository, VaultRepository};
+use shellumi_server_protocol::{
+    CommitBatchRequest, EncryptedEnvelope, MutationItem, VaultRecordFormat, GROUP_GRAPH_ENTITY_V1,
+};
+use shellumi_server_store::{
+    DeviceRepository, PgStore, SettingsRepository, SyncRepository, UserRepository, VaultRepository,
+};
 use uuid::Uuid;
 
 fn bootstrap_data(name: &str) -> (User, Organization, Session) {
@@ -113,6 +117,9 @@ async fn fresh_database_bootstrap_is_atomic_and_single_use() {
         let list = reopened.list_vaults_for_user(owner).await.unwrap();
         let listed = list.iter().find(|(vault, _)| vault.id == id).unwrap();
         assert_eq!(listed.0.record_format, record_format);
+        if record_format.is_some() {
+            assert_fenced_postgres_head_is_atomic(&store, &reopened, id, owner).await;
+        }
     }
 
     assert!(reopened
@@ -129,6 +136,91 @@ async fn fresh_database_bootstrap_is_atomic_and_single_use() {
         .await
         .unwrap();
     assert_eq!(value, "invalid");
+}
+
+// The signed HTTP test checks signature and request hashing. This test drives
+// two transactions against distinct objects from the same verified graph head.
+async fn assert_fenced_postgres_head_is_atomic(
+    a: &PgStore,
+    b: &PgStore,
+    vault_id: Uuid,
+    owner: Uuid,
+) {
+    let [left_device, right_device] = [Uuid::new_v4(), Uuid::new_v4()];
+    for device in [left_device, right_device] {
+        a.create_device(&Device {
+            id: device,
+            user_id: owner,
+            device_name: "store fixture".into(),
+            signing_public_key: format!("signing-fixture-{device}"),
+            agreement_public_key: format!("agreement-fixture-{device}"),
+            created_at: 1,
+            last_seen_at: None,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    let mutation = |key: &str| CommitBatchRequest {
+        protocol_version: 1,
+        vault_id,
+        idempotency_key: key.into(),
+        base_cursor: Some("seq:0".into()),
+        mutations: vec![MutationItem {
+            object_id: Uuid::new_v4().to_string(),
+            entity_type: GROUP_GRAPH_ENTITY_V1.into(),
+            expected_revision: 0,
+            deleted: false,
+            key_epoch: 1,
+            device_counter: 1,
+            encrypted_envelope: Some(EncryptedEnvelope {
+                format_version: 1,
+                suite: "aes256gcm_dek_v1".into(),
+                key_epoch: 1,
+                nonce: "fixture".into(),
+                ciphertext: "fixture".into(),
+                salt: String::new(),
+                kdf_iterations: 0,
+                associated_data: String::new(),
+            }),
+            device_signature: "verified by the service".into(),
+        }],
+    };
+    let left = mutation("left");
+    let right = mutation("right");
+    let (first, second) = tokio::join!(
+        a.apply_commit_batch(vault_id, left_device, &left, "left-hash"),
+        b.apply_commit_batch(vault_id, right_device, &right, "right-hash"),
+    );
+    let (device, winner, hash, ack, loser, err) = match (first, second) {
+        (Ok(ack), Err(err)) => (left_device, &left, "left-hash", ack, &right, err),
+        (Err(err), Ok(ack)) => (right_device, &right, "right-hash", ack, &left, err),
+        pair => panic!("expected one committed head and one precondition failure: {pair:?}"),
+    };
+    assert!(matches!(
+        err,
+        DomainError::StaleVaultHead {
+            expected: 0,
+            actual: 1
+        }
+    ));
+    assert_eq!(ack.commit_sequence, 1);
+    assert_eq!(
+        b.apply_commit_batch(vault_id, device, winner, hash)
+            .await
+            .unwrap(),
+        ack,
+    );
+    assert!(b
+        .find_record(vault_id, &loser.mutations[0].object_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(b
+        .find_idempotency(vault_id, &loser.idempotency_key)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

@@ -606,6 +606,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
         "websocket_notifications_v1".to_string(),
         "team_sharing_v1".to_string(),
         shellumi_server_protocol::VAULT_RECORD_FORMAT_FENCE_V1.to_string(),
+        shellumi_server_protocol::VAULT_HEAD_CAS_V1.to_string(),
     ];
     if state.config.collab_enabled {
         supported_features.push("terminal_collab_v1".to_string());
@@ -2477,6 +2478,7 @@ fn map_domain_error(err: DomainError) -> (StatusCode, Json<ErrorResponse>) {
         DomainError::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
         DomainError::PermissionDenied(_) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
         DomainError::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+        DomainError::StaleVaultHead { .. } => (StatusCode::CONFLICT, "STALE_VAULT_HEAD"),
         DomainError::VaultRecordFormatMismatch => {
             (StatusCode::CONFLICT, "VAULT_RECORD_FORMAT_MISMATCH")
         }

@@ -93,6 +93,16 @@ key epoch and no recovery KDF parameters. Clients, not the server, authenticate 
 validate the decrypted topology, identity links, and record ID. This server capability
 is a wire/storage fence, not proof a Desktop client supports the format.
 
+A server advertising `vault_head_cas_v1` requires a canonical `base_cursor`
+(`seq:0` at an empty head) for every new commit to a stable-group vault.
+The server compares the cursor under the same lock as the record update.
+Missing or malformed values return `400 INVALID_CURSOR`; a different head returns
+`409 STALE_VAULT_HEAD` without applying any mutations. Pull and revalidate the
+whole graph before preparing a new request. An exact authorized retry can still
+return its original acknowledgement, even when the head has advanced. The
+cursor is part of the idempotent request identity for new fenced commits.
+Legacy vaults do not acquire the new precondition.
+
 ## 4. Encrypted Envelope Specification
 
 Ciphertext payloads are encapsulated in the canonical `EncryptedEnvelope`:

@@ -109,3 +109,4 @@ Phase 11 follow-up (TASK-024): deletion poll authorization, session-specific log
 
 - Server transport prerequisite: immutable opt-in `stable_group_graph_v1` and old-client data-route fencing in the existing v1 API.
 - Follow-up: connect Desktop record selection, authenticated epoch-key sync, transactional hierarchy reconciliation, and existing-vault export/import with mixed-client and multi-device validation.
+- Stable-group writer prerequisite: transactional vault-head precondition, distinct from per-object revisions. Device key bootstrap and Desktop authoring remain separate.

@@ -1665,3 +1665,42 @@ This journal records every increment, decision, test execution, and verification
 - Known limitations / failed attempts: No in-place vault conversion, no Desktop interoperability claim, no client graph decode or credential transport added by the server fence.
 - Next precise step: Run exact-head PR and PostgreSQL acceptance CI, then integrate client graph/epoch path and validate synchronized parent/Windows identity links across devices.
 - Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:19:00Z — TASK-113 — Guard stable-group writes with a vault head precondition
+- Status: planned
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Two independently validated edits at one fenced head cannot jointly invalidate group references. Only one can apply; retrying its exact request is safe.
+- Implementation / files changed: Compare the base cursor under the same storage lock/transaction as commit. Keep the legacy path unchanged. Advertise the stronger guarantee explicitly.
+- Data migration or API compatibility: No migration; new fenced commits require a canonical base cursor, and existing cursorless exact retries can still recover cached acknowledgements.
+- Security / privacy review: Validate only authenticated, opaque commit metadata; never inspect plaintext graph records.
+- Tests added: Planned signed HTTP rejection/retry, real concurrent PostgreSQL compare-and-set, and unchanged legacy behavior.
+- Verification executed: Pending.
+- Known limitations / failed attempts: Key bootstrap and Desktop authoring are separate; client validates actual graph links.
+- Next precise step: Wire the vault-head precondition through the store and API.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:22:00Z — TASK-113 — Implemented transactional fenced head checks
+- Status: in_progress
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Serialize independently validated fenced graph edits without decrypting them.
+- Implementation / files changed: Protocol capability, API error mapping, idempotency hashing, shared cursor parser, in-memory and PostgreSQL stores, API and compatibility documentation.
+- Data migration or API compatibility: No schema changes; legacy request hashing and base behavior unchanged. Fenced callers need capability negotiation before authoring.
+- Security / privacy review: Head check follows membership/device and exact retry validation, and runs under the commit lock. No plaintext graph data or secrets are accepted.
+- Tests added: stable_group_records_require_explicit_format_on_every_data_route and assert_fenced_postgres_head_is_atomic (called from fresh_database_bootstrap_is_atomic_and_single_use).
+- Verification executed: Pending below.
+- Known limitations / failed attempts: This does not implement a transactional first device key envelope, Desktop editing, or a post-rotation history bridge.
+- Next precise step: Verify formatter, lint, signed fixture, and Postgres contention behavior.
+- Issue / PR / CI evidence: Pending.
+
+## 2026-12-06T14:24:00Z — TASK-113 — Signed API regression verified locally
+- Status: partial
+- Baseline / commit: 59bcf970351853302240599a4ccb24f1ef5ef386
+- Objective and acceptance criteria: Verify stale independent edits do not write and only an exact authorized retry returns the existing acknowledgement.
+- Implementation / files changed: Completed server and fixture changes documented above.
+- Data migration or API compatibility: None added; signed mutation envelope unchanged. Legacy vaults remain cursor-optional. Historical fenced commits that supplied a cursor before enforcement may need reconciliation by reading the feed rather than retrying.
+- Security / privacy review: No graph plaintext or real credentials; test uses a generated signing key and synthetic ciphertext.
+- Tests added: Signed HTTP test covers missing/malformed cursor, stale edit, same-request ACK, and changed-cursor rejection. Two separate fixture devices race through independent PostgreSQL pools in the database test.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings (pre-existing manifest dependency notices); cargo test --offline --locked -p shellumi-server --test sync_and_vaults stable_group_records_require_explicit_format_on_every_data_route: 1 passed, 0 failed. PostgreSQL and full hosted matrix pending.
+- Known limitations / failed attempts: Fixed a fixture borrow reported by the initial Clippy run. This change is not end-to-end Desktop authoring.
+- Next precise step: Run hosted CI including actual PostgreSQL contention, then implement safe key bootstrap and client writer.
+- Issue / PR / CI evidence: Pending draft review.

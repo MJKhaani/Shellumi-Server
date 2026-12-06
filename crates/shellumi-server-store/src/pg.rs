@@ -18,10 +18,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
-    compute_audit_hash, AuditRepository, CollabRepository, DeviceRepository, InMemoryStore,
-    InviteRepository, KeyEnvelopeRepository, OrgRepository, SessionRepository, SettingsRepository,
-    Store, SyncRepository, UserRepository, VaultRepository, GENESIS_AUDIT_HASH,
-    SERVER_SETTINGS_SINGLETON_ID,
+    compute_audit_hash, verify_fenced_base_cursor, AuditRepository, CollabRepository,
+    DeviceRepository, InMemoryStore, InviteRepository, KeyEnvelopeRepository, OrgRepository,
+    SessionRepository, SettingsRepository, Store, SyncRepository, UserRepository, VaultRepository,
+    GENESIS_AUDIT_HASH, SERVER_SETTINGS_SINGLETON_ID,
 };
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -1847,14 +1847,14 @@ impl SyncRepository for PgStore {
 
         // 1. Lock vault row for concurrency control
         let vault_row = sqlx::query(
-            "SELECT server_sequence, active_key_epoch, deleted_at FROM vaults WHERE id = $1 FOR UPDATE",
+            "SELECT server_sequence, active_key_epoch, deleted_at, stable_group_graph FROM vaults WHERE id = $1 FOR UPDATE",
         )
         .bind(vault_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
-        let (base_sequence, active_key_epoch) = match vault_row {
+        let (base_sequence, active_key_epoch, fenced) = match vault_row {
             Some(r) => {
                 let deleted: Option<DateTime<Utc>> = r.get("deleted_at");
                 if deleted.is_some() {
@@ -1863,6 +1863,7 @@ impl SyncRepository for PgStore {
                 (
                     r.get::<i64, _>("server_sequence") as u64,
                     r.get::<i32, _>("active_key_epoch") as u32,
+                    r.get::<bool, _>("stable_group_graph"),
                 )
             }
             None => return Err(DomainError::VaultNotFound(vault_id)),
@@ -1919,6 +1920,8 @@ impl SyncRepository for PgStore {
                 });
             }
         }
+
+        verify_fenced_base_cursor(fenced, req.base_cursor.as_deref(), base_sequence)?;
 
         // Validate key epoch for a new mutation.
         for m in &req.mutations {

@@ -94,6 +94,9 @@ pub enum DomainError {
     #[error("Invalid cursor: {0}")]
     InvalidCursor(String),
 
+    #[error("Vault head changed: expected sequence {expected}, current sequence {actual}")]
+    StaleVaultHead { expected: u64, actual: u64 },
+
     #[error("Cursor has expired")]
     CursorExpired,
 
