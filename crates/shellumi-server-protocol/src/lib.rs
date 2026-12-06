@@ -230,6 +230,8 @@ fn default_vault_type() -> String {
 
 /// Capability advertised by servers that enforce an immutable vault record format.
 pub const VAULT_RECORD_FORMAT_FENCE_V1: &str = "vault_record_format_fence_v1";
+/// Fenced commits require an exact optimistic precondition on the vault head.
+pub const VAULT_HEAD_CAS_V1: &str = "vault_head_cas_v1";
 /// Request header that acknowledges the vault's opt-in record format.
 pub const RECORD_FORMAT_HEADER: &str = "x-shellumi-record-format";
 pub const GROUP_GRAPH_ENTITY_V1: &str = "group_graph_v1";

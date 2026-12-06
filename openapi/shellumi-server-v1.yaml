@@ -462,8 +462,10 @@ paths:
                 $ref: '#/components/schemas/CommitBatchResponse'
         '403':
           description: Forbidden or invalid device signature
+        '400':
+          description: INVALID_CURSOR for a missing or malformed fenced base cursor
         '409':
-          description: CAS/idempotency conflict or VAULT_RECORD_FORMAT_MISMATCH
+          description: STALE_VAULT_HEAD, object CAS/idempotency conflict, or VAULT_RECORD_FORMAT_MISMATCH
 
   /api/v1/vaults/{id}/changes:
     get:
@@ -1654,6 +1656,7 @@ components:
         base_cursor:
           type: string
           nullable: true
+          description: Required for new stable-group commits (canonical seq:<number>); must match the current vault head.
         mutations:
           type: array
           items:

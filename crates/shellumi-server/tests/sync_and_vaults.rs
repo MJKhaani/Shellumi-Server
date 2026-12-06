@@ -1175,6 +1175,11 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
         .unwrap()
         .iter()
         .any(|feature| { feature == shellumi_server_protocol::VAULT_RECORD_FORMAT_FENCE_V1 }));
+    assert!(caps["supported_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| { feature == shellumi_server_protocol::VAULT_HEAD_CAS_V1 }));
     let new = send(
         "POST",
         "/api/v1/vaults",
@@ -1231,7 +1236,7 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
             protocol_version: CURRENT_PROTOCOL_VERSION,
             vault_id: vault,
             idempotency_key: key,
-            base_cursor: None,
+            base_cursor: (vault != legacy_vault).then(|| format!("seq:{revision}")),
             mutations: vec![create_signed_mutation(
                 vault, id, kind, revision, deleted, 1, counter, env, &keys,
             )],
@@ -1329,6 +1334,22 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
     .unwrap();
     assert_eq!(denial.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    for cursor in [Value::Null, Value::from("seq:00"), Value::from("seq:+0")] {
+        let mut malformed = insert.clone();
+        malformed["base_cursor"] = cursor;
+        let denied = send(
+            "POST",
+            &commits,
+            Some(format),
+            Some(device),
+            Some(malformed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body(denied).await["error_code"], "INVALID_CURSOR");
+    }
+
     let inserted = send(
         "POST",
         &commits,
@@ -1339,6 +1360,49 @@ async fn stable_group_records_require_explicit_format_on_every_data_route() {
     .await
     .unwrap();
     assert_eq!(inserted.status(), StatusCode::OK);
+    let unrelated_id = Uuid::new_v4().to_string();
+    let stale_edit = batch(
+        vault,
+        GROUP_GRAPH_ENTITY_V1,
+        &unrelated_id,
+        0,
+        false,
+        2,
+        "different-group".into(),
+        Some(&ciphertext),
+    );
+    let stale = send(
+        "POST",
+        &commits,
+        Some(format),
+        Some(device),
+        Some(stale_edit),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(body(stale).await["error_code"], "STALE_VAULT_HEAD");
+
+    let same = send(
+        "POST",
+        &commits,
+        Some(format),
+        Some(device),
+        Some(insert.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(same.status(), StatusCode::OK);
+    assert_eq!(body(same).await["commit_sequence"], 1);
+
+    let mut changed = insert.clone();
+    changed["base_cursor"] = Value::from("seq:1");
+    let changed = send("POST", &commits, Some(format), Some(device), Some(changed))
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::CONFLICT);
+    assert_eq!(body(changed).await["error_code"], "IDEMPOTENCY_CONFLICT");
+
     let replay = send("POST", &commits, None, Some(device), Some(insert))
         .await
         .unwrap();

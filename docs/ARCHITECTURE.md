@@ -100,3 +100,7 @@ The format is immutable at vault creation and persisted by PostgreSQL. For opted
 vaults the v1 data routes fence out clients that do not acknowledge the format; the
 server stores one opaque group per canonical object UUID. Hierarchy and identity
 dependency checks belong to the decrypting client. Legacy vaults and Drive are unchanged.
+
+Stable-group writes compare the supplied vault head under the commit lock, after
+authorized idempotent replay lookup. This protects a client-validated graph from
+concurrent writes to other objects without inspecting links on the server.
