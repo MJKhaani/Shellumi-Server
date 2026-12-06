@@ -55,6 +55,9 @@ pub enum DomainError {
     #[error("This vault already has a key or encrypted records")]
     InitialVaultKeyUnavailable,
 
+    #[error("A different key envelope already exists for this member device and epoch")]
+    MemberKeyEnvelopeConflict,
+
     #[error("This vault requires the stable team key workflow")]
     StableTeamKeyWorkflowRequired,
 

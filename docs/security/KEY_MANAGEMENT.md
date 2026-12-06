@@ -67,3 +67,5 @@ plaintext vault key. A client must preserve the pending wrap and verify its
 readback/unwrap before declaring success; generating a replacement on retry is
 not permitted. Do not use this first-device workflow to recover an existing
 team vault, rotate a key, or grant another member device access.
+
+An enrolled stable team owner or administrator can explicitly send one authenticated wrap to another current member device using the signed append-only grant API. A different sender or wrap cannot replace it. Verify the recipient device and fingerprint before granting. Membership removal blocks further authenticated retrieval but cannot erase a key already opened by the recipient, and stable team rotation is not implemented here.

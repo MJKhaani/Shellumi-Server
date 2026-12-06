@@ -110,3 +110,5 @@ checks device ownership and current owner membership under that lock. The first
 wrap is immutable through the legacy key routes. A writing device must have a
 wrap for the active epoch. The server verifies signature and structure, not
 whether an owner constructed a decryptable wrap; the client checks unwrap.
+
+A stable member-device key grant holds the same PostgreSQL vault-row lock as commits, rechecks both active user/device/membership bindings and the sender's current wrap, and appends exactly one envelope and audit entry in one transaction. The memory store provides the same semantics with a single write lock. Existing audit appenders take the vault lock to serialize even the first entry. There is no database migration.

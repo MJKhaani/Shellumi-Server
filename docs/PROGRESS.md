@@ -1730,3 +1730,29 @@ This journal records every increment, decision, test execution, and verification
 - Known limitations / failed attempts: Secure invitation wrapping for other devices, rotation and Desktop wiring are not implemented here.
 - Next precise step: Verify the hosted PostgreSQL race, then add client and member key support.
 - Issue / PR / CI evidence: Pending draft.
+
+## 2026-12-06T15:36:00Z — TASK-115 — Deliver stable team keys to explicitly selected member devices
+- Status: planned
+- Baseline / commit: 5ab3c2b0119c82085be4d814ec5d56083702c4be
+- Objective and acceptance criteria: An active owner or administrator with a current envelope may add one signed current-epoch opaque wrap for an active member's enrolled device. A conflicting request never replaces a wrap; authorized exact retry returns success.
+- Implementation / files changed: Add capability and request, device-bound signing preimage, API dispatch, serialized memory and PostgreSQL writes with same-transaction audit, and operational docs.
+- Data migration or API compatibility: No migration. Existing stable initialization, legacy workflows, and recipient-scoped retrieval retain their contracts.
+- Security / privacy review: Check current epoch, both live users/devices/memberships, sender role and held wrap under the vault write lock. No plaintext DEKs.
+- Tests added: Planned signed HTTP authorization and substitution scenarios, concurrent PostgreSQL append-only conflict/retry.
+- Verification executed: Pending.
+- Known limitations / failed attempts: No stable-key rotation, client connection, or release in this server slice.
+- Next precise step: Implement the server contract and storage guards.
+- Issue / PR / CI evidence: Pending parent review.
+
+## 2026-12-06T15:41:01Z — TASK-115 — Signed member-device grant implemented and locally verified
+- Status: partial
+- Baseline / commit: 5ab3c2b0119c82085be4d814ec5d56083702c4be
+- Objective and acceptance criteria: Signed, append-only grant for a current member device; no overwrite or repeat audit on authorized exact retry.
+- Implementation / files changed: New guarded wire endpoint, storage transaction, audit boundary, signing preimage, compatibility and security docs. New write and audit share the vault lock; the existing audit path takes the same lock for chain consistency.
+- Data migration or API compatibility: No schema migration or legacy clients' key workflow changes. Stable bootstrap remains separate.
+- Security / privacy review: Bound both devices and the active epoch; authorize under claim/device/membership/account checks; no DEK or ciphertext content in audit. Revocation blocks further service access, not possession of prior keys.
+- Tests added: stable_team_grants_are_explicit_append_only_and_recipient_scoped; assert_member_key_append_is_atomic under the mandatory fresh_database_bootstrap_is_atomic_and_single_use PostgreSQL case.
+- Verification executed: Linux cargo fmt --all -- --check, git diff --check, cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings, cargo test --offline --locked --workspace --all-features (101 successful harness outcomes, five PostgreSQL-dependent cases returned early with no configured database), cargo test --offline --locked --doc --workspace, cargo build --offline --locked --workspace --all-features; OpenAPI parsed and schema reference verified with PyYAML. Cargo audit unavailable in this workspace. Actual hosted PostgreSQL, CI container build, and cross-repo client integration are pending.
+- Known limitations / failed attempts: Rotation, recovery of lost keys, and client-side key verification are independent of this server route.
+- Next precise step: Open the server draft/trigger required hosted CI and integrate the client against the verified wire fixture.
+- Issue / PR / CI evidence: Pending parent publication.

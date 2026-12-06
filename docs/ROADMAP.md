@@ -111,3 +111,4 @@ Phase 11 follow-up (TASK-024): deletion poll authorization, session-specific log
 - Follow-up: connect Desktop record selection, authenticated epoch-key sync, transactional hierarchy reconciliation, and existing-vault export/import with mixed-client and multi-device validation.
 - Stable-group writer prerequisite: transactional vault-head precondition, distinct from per-object revisions. Device key bootstrap and Desktop authoring remain separate.
 - Stable team vault key bootstrap: first-owner envelope and per-device write check. Invited member device wraps, safe rotation, and Desktop setup/authoring remain separate.
+- Stable team member-device wraps: explicit signed owner/administrator grants, append-only per epoch and device. Desktop grant/enrollment integration and stable epoch rotation require separate validation.

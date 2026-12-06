@@ -55,6 +55,45 @@ fn verify_initial_team_key(envelope: &VaultKeyEnvelope) -> Result<(), DomainErro
     Ok(())
 }
 
+fn verify_member_key_scope(envelope: &VaultKeyEnvelope) -> Result<(), DomainError> {
+    if envelope.vault_id.is_nil()
+        || envelope.sender_device_id.is_nil()
+        || envelope.recipient_device_id.is_nil()
+        || envelope.sender_device_id == envelope.recipient_device_id
+        || envelope.epoch == 0
+    {
+        return Err(DomainError::InvalidInput(
+            "Member key grant needs a distinct recipient and current epoch".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_member_key_epoch(provided: u32, current: u32) -> Result<(), DomainError> {
+    match provided.cmp(&current) {
+        std::cmp::Ordering::Less => Err(DomainError::StaleKeyEpoch { current, provided }),
+        std::cmp::Ordering::Greater => Err(DomainError::FutureKeyEpoch { current, provided }),
+        std::cmp::Ordering::Equal => Ok(()),
+    }
+}
+
+fn member_key_audit(tenant_id: Uuid, caller: Uuid, envelope: &VaultKeyEnvelope) -> AuditEvent {
+    AuditEvent {
+        id: 0,
+        vault_id: envelope.vault_id,
+        tenant_id,
+        actor_user_id: caller,
+        actor_device_id: Some(envelope.sender_device_id),
+        action: "keys.grant_member_device".into(),
+        target_type: "device".into(),
+        target_id: envelope.recipient_device_id.to_string(),
+        details: None,
+        predecessor_hash: String::new(),
+        event_hash: String::new(),
+        created_at: envelope.created_at,
+    }
+}
+
 pub mod pg;
 pub use pg::{run_migrations, AnyStore, PgStore, MIGRATOR};
 
@@ -194,6 +233,12 @@ pub trait KeyEnvelopeRepository: Send + Sync {
     async fn initialize_team_key(
         &self,
         owner: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError>;
+    /// Atomically authorize and append one member-device wrap, returning false on exact retry.
+    async fn grant_member_device_key(
+        &self,
+        caller: Uuid,
         envelope: &VaultKeyEnvelope,
     ) -> Result<bool, DomainError>;
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError>;
@@ -1232,6 +1277,84 @@ impl KeyEnvelopeRepository for InMemoryStore {
         Ok(true)
     }
 
+    async fn grant_member_device_key(
+        &self,
+        caller: Uuid,
+        envelope: &VaultKeyEnvelope,
+    ) -> Result<bool, DomainError> {
+        verify_member_key_scope(envelope)?;
+        let mut state = self.state.write().await;
+        let vault = state
+            .vaults
+            .get(&envelope.vault_id)
+            .filter(|vault| vault.deleted_at.is_none())
+            .ok_or(DomainError::NotFound)?;
+        let member_role = |user| {
+            state
+                .vault_members
+                .iter()
+                .find(|member| member.vault_id == envelope.vault_id && member.user_id == user)
+                .map(|member| member.role)
+                .ok_or(DomainError::NotFound)
+        };
+        if !member_role(caller)?.can_admin() {
+            return Err(DomainError::PermissionDenied(
+                "Only owners and administrators can grant a member device key".into(),
+            ));
+        }
+        let sender = state
+            .devices
+            .get(&envelope.sender_device_id)
+            .filter(|device| device.user_id == caller)
+            .ok_or(DomainError::NotFound)?;
+        if sender.revoked_at.is_some() {
+            return Err(DomainError::DeviceRevoked);
+        }
+        let recipient = state
+            .devices
+            .get(&envelope.recipient_device_id)
+            .filter(|device| device.revoked_at.is_none())
+            .ok_or(DomainError::NotFound)?;
+        member_role(recipient.user_id)?;
+        if ![caller, recipient.user_id]
+            .into_iter()
+            .all(|user| state.users.get(&user).is_some_and(|user| user.is_active))
+        {
+            return Err(DomainError::NotFound);
+        }
+        if vault.record_format.is_none() || vault.vault_type != VaultType::Team {
+            return Err(DomainError::VaultRecordFormatMismatch);
+        }
+        verify_member_key_epoch(envelope.epoch, vault.active_key_epoch)?;
+        let tenant_id = vault.tenant_id;
+        let current = |device| {
+            state.key_envelopes.iter().find(|row| {
+                row.vault_id == envelope.vault_id
+                    && row.epoch == envelope.epoch
+                    && row.recipient_device_id == device
+            })
+        };
+        if current(envelope.sender_device_id).is_none() {
+            return Err(DomainError::InitialVaultKeyRequired);
+        }
+        if let Some(existing) = current(envelope.recipient_device_id) {
+            return if existing.sender_device_id == envelope.sender_device_id
+                && existing.wrapped_dek == envelope.wrapped_dek
+                && existing.key_agreement_ephemeral_pk == envelope.key_agreement_ephemeral_pk
+            {
+                Ok(false)
+            } else {
+                Err(DomainError::MemberKeyEnvelopeConflict)
+            };
+        }
+        state.key_envelopes.push(envelope.clone());
+        append_memory_audit_event(
+            &mut state,
+            &mut member_key_audit(tenant_id, caller, envelope),
+        );
+        Ok(true)
+    }
+
     async fn save_envelopes(&self, envelopes: &[VaultKeyEnvelope]) -> Result<(), DomainError> {
         let mut lock = self.state.write().await;
         if envelopes.iter().any(|env| {
@@ -1291,34 +1414,38 @@ impl KeyEnvelopeRepository for InMemoryStore {
     }
 }
 
+fn append_memory_audit_event(lock: &mut MemoryState, event: &mut AuditEvent) {
+    lock.next_audit_id += 1;
+    let new_id = lock.next_audit_id;
+    event.id = new_id;
+
+    let latest_hash = lock
+        .audit_events
+        .iter()
+        .rfind(|e| e.vault_id == event.vault_id)
+        .map(|e| e.event_hash.clone())
+        .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
+
+    event.predecessor_hash = latest_hash.clone();
+    event.event_hash = compute_audit_hash(
+        new_id,
+        event.vault_id,
+        event.actor_user_id,
+        &event.action,
+        &event.target_type,
+        &event.target_id,
+        &latest_hash,
+        event.created_at,
+    );
+
+    lock.audit_events.push(event.clone());
+}
+
 #[async_trait]
 impl AuditRepository for InMemoryStore {
     async fn append_audit_event(&self, event: &mut AuditEvent) -> Result<(), DomainError> {
         let mut lock = self.state.write().await;
-        lock.next_audit_id += 1;
-        let new_id = lock.next_audit_id;
-        event.id = new_id;
-
-        let latest_hash = lock
-            .audit_events
-            .iter()
-            .rfind(|e| e.vault_id == event.vault_id)
-            .map(|e| e.event_hash.clone())
-            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
-
-        event.predecessor_hash = latest_hash.clone();
-        event.event_hash = compute_audit_hash(
-            new_id,
-            event.vault_id,
-            event.actor_user_id,
-            &event.action,
-            &event.target_type,
-            &event.target_id,
-            &latest_hash,
-            event.created_at,
-        );
-
-        lock.audit_events.push(event.clone());
+        append_memory_audit_event(&mut lock, event);
         Ok(())
     }
 

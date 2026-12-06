@@ -6,8 +6,8 @@ use shellumi_server_protocol::{
     CommitBatchRequest, EncryptedEnvelope, MutationItem, VaultRecordFormat, GROUP_GRAPH_ENTITY_V1,
 };
 use shellumi_server_store::{
-    DeviceRepository, KeyEnvelopeRepository, PgStore, SettingsRepository, SyncRepository,
-    UserRepository, VaultRepository,
+    AuditRepository, DeviceRepository, KeyEnvelopeRepository, PgStore, SettingsRepository,
+    SyncRepository, UserRepository, VaultRepository,
 };
 use uuid::Uuid;
 
@@ -266,6 +266,7 @@ async fn assert_fenced_postgres_head_is_atomic(
                 .commit_sequence,
             1
         );
+        assert_member_key_append_is_atomic(a, b, vault_id, owner, holder, other).await;
         a.revoke_device(holder, owner).await.unwrap();
         assert!(matches!(
             b.initialize_team_key(owner, &stored).await,
@@ -306,6 +307,99 @@ async fn assert_fenced_postgres_head_is_atomic(
         .await
         .unwrap()
         .is_none());
+}
+
+// Invoked by the existing required PostgreSQL fixture, with two separate database pools.
+async fn assert_member_key_append_is_atomic(
+    a: &PgStore,
+    b: &PgStore,
+    vault_id: Uuid,
+    owner: Uuid,
+    holder: Uuid,
+    unwrapped: Uuid,
+) {
+    let (recipient_user, _, _) = bootstrap_data("member-key-recipient");
+    a.create_user(&recipient_user).await.unwrap();
+    let recipient = Uuid::new_v4();
+    a.create_device(&Device {
+        id: recipient,
+        user_id: recipient_user.id,
+        device_name: "member fixture".into(),
+        signing_public_key: "member-signing-fixture".into(),
+        agreement_public_key: "member-agreement-fixture".into(),
+        created_at: 1,
+        last_seen_at: None,
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    let left = VaultKeyEnvelope {
+        vault_id,
+        epoch: 1,
+        recipient_device_id: recipient,
+        sender_device_id: holder,
+        wrapped_dek: "left-fixture".into(),
+        key_agreement_ephemeral_pk: Some("fixture-ephemeral".into()),
+        created_at: 2,
+    };
+    assert!(matches!(
+        b.grant_member_device_key(owner, &left).await,
+        Err(DomainError::NotFound)
+    ));
+    a.add_vault_member(&VaultMember {
+        vault_id,
+        user_id: recipient_user.id,
+        role: VaultRole::Editor,
+        joined_at: 2,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        a.grant_member_device_key(
+            owner,
+            &VaultKeyEnvelope {
+                sender_device_id: unwrapped,
+                ..left.clone()
+            }
+        )
+        .await,
+        Err(DomainError::InitialVaultKeyRequired)
+    ));
+    let right = VaultKeyEnvelope {
+        wrapped_dek: "right-fixture".into(),
+        ..left.clone()
+    };
+    let (winner, loser) = match tokio::join!(
+        a.grant_member_device_key(owner, &left),
+        b.grant_member_device_key(owner, &right),
+    ) {
+        (Ok(true), Err(DomainError::MemberKeyEnvelopeConflict)) => (&left, &right),
+        (Err(DomainError::MemberKeyEnvelopeConflict), Ok(true)) => (&right, &left),
+        pair => panic!("expected exactly one member key insert: {pair:?}"),
+    };
+    assert!(!b.grant_member_device_key(owner, winner).await.unwrap());
+    assert!(matches!(
+        b.grant_member_device_key(owner, loser).await,
+        Err(DomainError::MemberKeyEnvelopeConflict)
+    ));
+    assert_eq!(
+        b.get_envelopes_for_device(vault_id, recipient, Some(1))
+            .await
+            .unwrap(),
+        vec![winner.clone()]
+    );
+    let log = b.list_audit_events(vault_id, 20, 0).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|event| event.action == "keys.grant_member_device")
+            .count(),
+        1
+    );
+    a.revoke_device(recipient, recipient_user.id).await.unwrap();
+    assert!(matches!(
+        b.grant_member_device_key(owner, winner).await,
+        Err(DomainError::NotFound)
+    ));
 }
 
 #[tokio::test]

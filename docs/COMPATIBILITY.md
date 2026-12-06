@@ -125,6 +125,13 @@ stable-team vaults. Member-device key distribution and safe rotation are not
 part of this bootstrap. Legacy and stable-format **personal** vault key
 behavior is unchanged.
 
+Member devices in a stable team vault use the separate
+`stable_team_member_key_v1` capability and the
+[append-only grant API](API.md#stable-team-member-device-key-grant). A client
+must check for this capability, not fall back to legacy key publication,
+and treat an existing different wrap as a conflict. This changes neither
+Server legacy vaults nor Google Drive/local vaults.
+
 ## 4. Encrypted Envelope Specification
 
 Ciphertext payloads are encapsulated in the canonical `EncryptedEnvelope`:

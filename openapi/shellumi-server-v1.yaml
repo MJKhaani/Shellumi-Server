@@ -506,6 +506,60 @@ paths:
         '422':
           description: Malformed key envelope
 
+  /api/v1/vaults/{id}/keys/member-envelope:
+    post:
+      summary: Append a signed key wrap for one member device
+      description: Check stable_team_member_key_v1 before use. The enrolled owner or administrator must already hold a wrap at the active epoch. The recipient device must belong to a current member and differ from the sender.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VaultRecordFormatHeader'
+        - name: X-Device-Id
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [epoch, recipient_device_id, wrapped_dek, ephemeral_public_key, device_signature]
+              properties:
+                epoch: { type: integer, minimum: 1, maximum: 4294967295 }
+                recipient_device_id: { type: string, format: uuid }
+                wrapped_dek: { type: string, format: byte, minLength: 80, maxLength: 80 }
+                ephemeral_public_key: { type: string, format: byte, minLength: 44, maxLength: 44 }
+                device_signature: { type: string, format: byte, minLength: 88, maxLength: 88 }
+      responses:
+        '200':
+          description: Identical authorized retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantMemberDeviceKeyResponse'
+        '201':
+          description: New member-device wrap stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantMemberDeviceKeyResponse'
+        '401':
+          description: Authentication is required
+        '403':
+          description: Invalid signature or grantor cannot administer this vault
+        '404':
+          description: Vault or recipient device unavailable
+        '409':
+          description: Existing incompatible wrap, wrong vault format or epoch, or sender does not hold a wrap
+        '422':
+          description: Malformed key envelope
+
   /api/v1/vaults/{id}/changes:
     get:
       summary: Get delta changes feed
@@ -1926,6 +1980,14 @@ components:
           format: uuid
         role:
           type: string
+
+    GrantMemberDeviceKeyResponse:
+      type: object
+      required: [vault_id, epoch, recipient_device_id]
+      properties:
+        vault_id: { type: string, format: uuid }
+        epoch: { type: integer, minimum: 1 }
+        recipient_device_id: { type: string, format: uuid }
 
     KeyEnvelopeItem:
       type: object

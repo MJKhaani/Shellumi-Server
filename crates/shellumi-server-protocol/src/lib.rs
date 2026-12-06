@@ -234,6 +234,8 @@ pub const VAULT_RECORD_FORMAT_FENCE_V1: &str = "vault_record_format_fence_v1";
 pub const VAULT_HEAD_CAS_V1: &str = "vault_head_cas_v1";
 /// A fresh stable-team vault can register one device-signed epoch-one wrap.
 pub const STABLE_TEAM_KEY_BOOTSTRAP_V1: &str = "stable_team_key_bootstrap_v1";
+/// Signed append-only grants for enrolled member devices in stable team vaults.
+pub const STABLE_TEAM_MEMBER_KEY_V1: &str = "stable_team_member_key_v1";
 /// Request header that acknowledges the vault's opt-in record format.
 pub const RECORD_FORMAT_HEADER: &str = "x-shellumi-record-format";
 pub const GROUP_GRAPH_ENTITY_V1: &str = "group_graph_v1";
@@ -457,6 +459,25 @@ pub struct InitializeTeamVaultKeyRequest {
     pub wrapped_dek: String,
     pub ephemeral_public_key: String,
     pub device_signature: String,
+}
+
+/// Explicit append-only key grant for one member device at the active epoch.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantMemberDeviceKeyRequest {
+    pub epoch: u32,
+    pub recipient_device_id: Uuid,
+    pub wrapped_dek: String,
+    pub ephemeral_public_key: String,
+    pub device_signature: String,
+}
+
+/// Acknowledges the exact scope of the stored member-device key grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantMemberDeviceKeyResponse {
+    pub vault_id: Uuid,
+    pub epoch: u32,
+    pub recipient_device_id: Uuid,
 }
 
 /// Request to publish wrapped key envelopes (`POST /api/v1/vaults/{id}/keys/envelopes`).
